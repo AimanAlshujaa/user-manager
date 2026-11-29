@@ -1,6 +1,16 @@
 import 'dotenv/config';
 import http from 'node:http';
-import { randomInt } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { randomInt, randomUUID } from 'node:crypto';
+import { createDefaultTemplateLayout, DEFAULT_QR_URL_TEMPLATE } from './lib/MariaDBRadiusStore.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const UPLOADS_TEMPLATES_DIR = path.join(__dirname, 'uploads', 'templates');
+fs.mkdirSync(UPLOADS_TEMPLATES_DIR, { recursive: true });
+const QRCODE_JS_PATH = path.join(__dirname, 'node_modules', 'qrcode-generator', 'dist', 'qrcode.js');
+
 let dbStore = null;
 try {
   const { MariaDBRadiusStore } = await import('./lib/MariaDBRadiusStore.mjs');
@@ -48,6 +58,7 @@ class RadiusEngine {
     this.resellers = [];
     this.voucher_batches = [];
     this.voucher_cards = [];
+    this.voucher_templates = [];
     this.reseller_transactions = [];
     this.seed();
   }
@@ -166,6 +177,23 @@ class RadiusEngine {
     for (const p of initialProfiles) {
       this.createProfile(p);
     }
+
+    this.voucher_templates.push({
+      id: 1,
+      name: 'القالب الافتراضي المرن (بدون خلفية)',
+      mode: 'CLASSIC_CARD',
+      image_path: null,
+      image_width: null,
+      image_height: null,
+      layout: createDefaultTemplateLayout('CLASSIC_CARD'),
+      default_profile_id: null,
+      profile_display_name: null,
+      reseller_id: null,
+      reseller_name: null,
+      is_default: true,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
 
     const adminActor = { id: 1, username: 'admin', role: 'SUPER_ADMIN' };
     const resellerActor = { id: 2, username: 'waha_agent', role: 'RESELLER' };
@@ -615,6 +643,9 @@ class RadiusEngine {
       profile_id: profile.id,
       profile_display_name: profile.display_name,
       speed_limit: profile.speed_limit,
+      data_limit_mb: profile.data_limit_mb,
+      time_limit: profile.time_limit,
+      validity_days: profile.validity_days,
       price: profile.price,
       quantity,
       reseller_id: targetResellerId,
@@ -626,6 +657,7 @@ class RadiusEngine {
       unit_cost: unitCost,
       total_cost: totalCost,
       notes: dto.notes || null,
+      template_id: dto.templateId && Number(dto.templateId) > 0 ? Number(dto.templateId) : null,
       created_at: new Date().toISOString(),
     };
     this.voucher_batches.unshift(batchRecord);
@@ -1220,6 +1252,199 @@ class RadiusEngine {
     }));
     return { cards };
   }
+
+  _enrichTemplate(tpl) {
+    const profile = tpl.default_profile_id
+      ? this.profiles_meta.find((p) => p.id === Number(tpl.default_profile_id))
+      : null;
+    const reseller = tpl.reseller_id
+      ? this.resellers.find((r) => r.id === Number(tpl.reseller_id))
+      : null;
+    return {
+      ...tpl,
+      profile_display_name: profile?.display_name || null,
+      reseller_name: reseller?.name || null,
+    };
+  }
+
+  getTemplates(actor) {
+    const isSuper = actor?.role === 'SUPER_ADMIN';
+    const list = isSuper
+      ? this.voucher_templates
+      : this.voucher_templates.filter((t) => t.reseller_id === null || Number(t.reseller_id) === Number(actor.id));
+    return list
+      .slice()
+      .sort((a, b) => Number(b.is_default) - Number(a.is_default) || b.id - a.id)
+      .map((t) => this._enrichTemplate(t));
+  }
+
+  getTemplateById(id, actor) {
+    const tpl = this.voucher_templates.find((t) => t.id === Number(id));
+    if (!tpl) {
+      const err = new Error('القالب غير موجود');
+      err.statusCode = 404;
+      throw err;
+    }
+    if (actor?.role !== 'SUPER_ADMIN' && tpl.reseller_id !== null && Number(tpl.reseller_id) !== Number(actor.id)) {
+      const err = new Error('غير مصرح لك بالوصول إلى هذا القالب');
+      err.statusCode = 403;
+      throw err;
+    }
+    return this._enrichTemplate(tpl);
+  }
+
+  createTemplate(data, actor) {
+    const name = String(data.name || '').trim();
+    if (!name) {
+      const err = new Error('اسم القالب مطلوب');
+      err.statusCode = 400;
+      throw err;
+    }
+    const mode = data.mode === 'CLASSIC_CARD' ? 'CLASSIC_CARD' : 'IMAGE_OVERLAY';
+    const layout = data.layout && typeof data.layout === 'object' ? data.layout : createDefaultTemplateLayout(mode);
+    const defaultProfileId =
+      data.default_profile_id && Number(data.default_profile_id) > 0 ? Number(data.default_profile_id) : null;
+    const isSuper = actor?.role === 'SUPER_ADMIN';
+    const resellerId = isSuper
+      ? data.reseller_id && Number(data.reseller_id) > 0
+        ? Number(data.reseller_id)
+        : null
+      : Number(actor.id);
+    const isDefault = isSuper && Boolean(data.is_default);
+
+    if (isDefault) {
+      this.voucher_templates.forEach((t) => {
+        if (t.reseller_id === null) t.is_default = false;
+      });
+    }
+    if (defaultProfileId !== null) {
+      this.voucher_templates.forEach((t) => {
+        if (t.default_profile_id === defaultProfileId && t.reseller_id === resellerId) {
+          t.default_profile_id = null;
+        }
+      });
+    }
+
+    const now = new Date().toISOString();
+    const record = {
+      id: this.nextId(),
+      name,
+      mode,
+      image_path: data.image_path || null,
+      image_width: data.image_width ? Number(data.image_width) : null,
+      image_height: data.image_height ? Number(data.image_height) : null,
+      layout: JSON.parse(JSON.stringify(layout)),
+      default_profile_id: defaultProfileId,
+      reseller_id: resellerId,
+      is_default: isDefault,
+      created_at: now,
+      updated_at: now,
+    };
+    this.voucher_templates.push(record);
+    return this._enrichTemplate(record);
+  }
+
+  updateTemplate(id, data, actor) {
+    const tpl = this.voucher_templates.find((t) => t.id === Number(id));
+    if (!tpl) {
+      const err = new Error('القالب غير موجود');
+      err.statusCode = 404;
+      throw err;
+    }
+    const isSuper = actor?.role === 'SUPER_ADMIN';
+    if (!isSuper && (tpl.reseller_id === null || Number(tpl.reseller_id) !== Number(actor.id))) {
+      const err = new Error('غير مصرح لك بتعديل هذا القالب');
+      err.statusCode = 403;
+      throw err;
+    }
+
+    if (data.name !== undefined) {
+      const name = String(data.name).trim();
+      if (!name) {
+        const err = new Error('اسم القالب مطلوب');
+        err.statusCode = 400;
+        throw err;
+      }
+      tpl.name = name;
+    }
+    if (data.mode !== undefined) {
+      tpl.mode = data.mode === 'CLASSIC_CARD' ? 'CLASSIC_CARD' : 'IMAGE_OVERLAY';
+    }
+    let previousImagePath = null;
+    if (data.image_path !== undefined) {
+      const nextPath = data.image_path || null;
+      if (tpl.image_path && nextPath !== tpl.image_path) {
+        previousImagePath = tpl.image_path;
+      }
+      tpl.image_path = nextPath;
+    }
+    if (data.image_width !== undefined) tpl.image_width = data.image_width ? Number(data.image_width) : null;
+    if (data.image_height !== undefined) tpl.image_height = data.image_height ? Number(data.image_height) : null;
+    if (data.layout !== undefined && typeof data.layout === 'object') {
+      tpl.layout = JSON.parse(JSON.stringify(data.layout));
+    }
+    if (data.default_profile_id !== undefined) {
+      const nextProfId =
+        data.default_profile_id && Number(data.default_profile_id) > 0 ? Number(data.default_profile_id) : null;
+      if (nextProfId !== null) {
+        this.voucher_templates.forEach((other) => {
+          if (other.id !== tpl.id && other.default_profile_id === nextProfId && other.reseller_id === tpl.reseller_id) {
+            other.default_profile_id = null;
+          }
+        });
+      }
+      tpl.default_profile_id = nextProfId;
+    }
+    if (isSuper && data.is_default !== undefined) {
+      const nextDef = Boolean(data.is_default);
+      if (nextDef) {
+        this.voucher_templates.forEach((other) => {
+          if (other.id !== tpl.id && other.reseller_id === null) other.is_default = false;
+        });
+      }
+      tpl.is_default = nextDef;
+    }
+    tpl.updated_at = new Date().toISOString();
+    return { template: this._enrichTemplate(tpl), previousImagePath };
+  }
+
+  deleteTemplate(id, actor) {
+    const idx = this.voucher_templates.findIndex((t) => t.id === Number(id));
+    if (idx === -1) {
+      const err = new Error('القالب غير موجود');
+      err.statusCode = 404;
+      throw err;
+    }
+    const tpl = this.voucher_templates[idx];
+    const isSuper = actor?.role === 'SUPER_ADMIN';
+    if (!isSuper && (tpl.reseller_id === null || Number(tpl.reseller_id) !== Number(actor.id))) {
+      const err = new Error('غير مصرح لك بحذف هذا القالب');
+      err.statusCode = 403;
+      throw err;
+    }
+    this.voucher_templates.splice(idx, 1);
+    return { success: true, deletedImagePath: tpl.image_path || null };
+  }
+
+  duplicateTemplate(id, options = {}, actor) {
+    const source = this.getTemplateById(id, actor);
+    const cloneName = String(options.name || `${source.name} (نسخة)`).trim();
+    const isSuper = actor?.role === 'SUPER_ADMIN';
+    return this.createTemplate(
+      {
+        name: cloneName,
+        mode: source.mode,
+        image_path: options.image_path !== undefined ? options.image_path : source.image_path,
+        image_width: options.image_width !== undefined ? options.image_width : source.image_width,
+        image_height: options.image_height !== undefined ? options.image_height : source.image_height,
+        layout: source.layout,
+        default_profile_id: null,
+        reseller_id: isSuper ? source.reseller_id : Number(actor.id),
+        is_default: false,
+      },
+      actor
+    );
+  }
 }
 
 const store = new RadiusEngine();
@@ -1234,18 +1459,125 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
-function parseBody(req) {
-  return new Promise((resolve) => {
-    let body = '';
-    req.on('data', (chunk) => (body += chunk));
+function parseBody(req, maxBytes = 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let totalBytes = 0;
+    let aborted = false;
+
+    req.on('data', (chunk) => {
+      if (aborted) return;
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        aborted = true;
+        chunks.length = 0;
+        req.pause();
+        const err = new Error('حجم البيانات المرسلة يتجاوز الحد المسموح به');
+        err.statusCode = 413;
+        reject(err);
+        return;
+      }
+      chunks.push(chunk);
+    });
+
     req.on('end', () => {
+      if (aborted) return;
+      const bodyStr = Buffer.concat(chunks).toString('utf8');
       try {
-        resolve(body ? JSON.parse(body) : {});
+        resolve(bodyStr ? JSON.parse(bodyStr) : {});
       } catch {
         resolve({});
       }
     });
+
+    req.on('error', (err) => {
+      if (!aborted) reject(err);
+    });
   });
+}
+
+const TEMPLATE_IMAGE_MIME_MAP = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+};
+
+function detectImageMagicExt(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return null;
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return 'png';
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'jpg';
+  }
+  if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'webp';
+  }
+  return null;
+}
+
+function saveTemplateImageDataUrl(dataUrl) {
+  const match = String(dataUrl || '').match(/^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!match) {
+    const err = new Error('صيغة الصورة غير مدعومة. المسموح: PNG أو JPG أو WebP فقط');
+    err.statusCode = 400;
+    throw err;
+  }
+  const declaredMime = match[1].toLowerCase();
+  const expectedExt = TEMPLATE_IMAGE_MIME_MAP[declaredMime];
+  const base64Clean = match[2].replace(/\s+/g, '');
+  const buffer = Buffer.from(base64Clean, 'base64');
+
+  if (buffer.length === 0 || buffer.length > 5 * 1024 * 1024) {
+    const err = new Error('حجم صورة القالب يجب ألا يتجاوز 5 ميجابايت');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const detectedExt = detectImageMagicExt(buffer);
+  if (!detectedExt || detectedExt !== expectedExt) {
+    const err = new Error('محتوى ملف الصورة غير صالح أو لا يطابق الصيغة المعلنة');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const filename = `${randomUUID()}.${detectedExt}`;
+  fs.mkdirSync(UPLOADS_TEMPLATES_DIR, { recursive: true });
+  fs.writeFileSync(path.join(UPLOADS_TEMPLATES_DIR, filename), buffer);
+  return `/uploads/templates/${filename}`;
+}
+
+function copyTemplateImageFile(imagePath) {
+  if (!imagePath || !String(imagePath).startsWith('/uploads/templates/')) return null;
+  const base = path.basename(String(imagePath));
+  if (!/^[a-f0-9-]+\.(png|jpg|webp)$/i.test(base)) return null;
+  const src = path.join(UPLOADS_TEMPLATES_DIR, base);
+  if (!fs.existsSync(src)) return null;
+  const ext = path.extname(base).toLowerCase();
+  const newName = `${randomUUID()}${ext}`;
+  fs.copyFileSync(src, path.join(UPLOADS_TEMPLATES_DIR, newName));
+  return `/uploads/templates/${newName}`;
+}
+
+function deleteTemplateImageFile(imagePath) {
+  if (!imagePath || !String(imagePath).startsWith('/uploads/templates/')) return;
+  const base = path.basename(String(imagePath));
+  if (!/^[a-f0-9-]+\.(png|jpg|webp)$/i.test(base)) return;
+  const target = path.join(UPLOADS_TEMPLATES_DIR, base);
+  try {
+    if (fs.existsSync(target)) fs.unlinkSync(target);
+  } catch {
+    // Ignore file cleanup errors
+  }
 }
 
 const DASHBOARD_HTML = `<!DOCTYPE html>
@@ -1254,6 +1586,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>RadiusPro — نظام إدارة شبكات MikroTik Hotspot & FreeRADIUS 3.x</title>
+  <script src="/vendor/qrcode.js"></script>
+  <style id="dynamic-print-page-style"></style>
   <style>
     :root {
       --bg: #f1f5f9;
@@ -2109,14 +2443,311 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       color: #1e293b;
       cursor: pointer;
     }
-    /* Printable A4 Sheet */
+    /* Printable A4 Sheet & Custom Template Engine */
     .a4-sheet {
       background: #fff;
-      max-width: 210mm;
+      width: 210mm;
       margin: 0 auto 24px;
-      padding: 10px;
       border: 1px solid #cbd5e1;
       border-radius: 10px;
+      box-sizing: border-box;
+      box-shadow: 0 4px 18px rgba(15, 23, 42, 0.06);
+    }
+    .a4-grid {
+      display: grid;
+      width: 100%;
+      box-sizing: border-box;
+    }
+    .tpl-card-cell {
+      position: relative;
+      box-sizing: border-box;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .tpl-card {
+      container-type: inline-size;
+      position: relative;
+      overflow: hidden;
+      box-sizing: border-box;
+      background: #fff;
+      user-select: none;
+      -webkit-print-color-adjust: exact !important;
+      print-color-adjust: exact !important;
+    }
+    .tpl-card-bg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: fill;
+      z-index: 1;
+      pointer-events: none;
+    }
+    .tpl-el {
+      position: absolute;
+      z-index: 2;
+      display: flex;
+      align-items: center;
+      overflow: hidden;
+      line-height: 1.1;
+      box-sizing: border-box;
+      white-space: nowrap;
+    }
+    .tpl-qr-box {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      height: 100%;
+      box-sizing: border-box;
+      overflow: hidden;
+    }
+    .tpl-qr-box svg {
+      width: 100%;
+      height: 100%;
+      max-width: 100%;
+      max-height: 100%;
+      display: block;
+    }
+    .crop-mark {
+      position: absolute;
+      width: 2.2mm;
+      height: 2.2mm;
+      pointer-events: none;
+      z-index: 5;
+    }
+    .cm-tl { top: -0.6mm; left: -0.6mm; border-top: 0.35mm solid #64748b; border-left: 0.35mm solid #64748b; }
+    .cm-tr { top: -0.6mm; right: -0.6mm; border-top: 0.35mm solid #64748b; border-right: 0.35mm solid #64748b; }
+    .cm-bl { bottom: -0.6mm; left: -0.6mm; border-bottom: 0.35mm solid #64748b; border-left: 0.35mm solid #64748b; }
+    .cm-br { bottom: -0.6mm; right: -0.6mm; border-bottom: 0.35mm solid #64748b; border-right: 0.35mm solid #64748b; }
+
+    /* Template Picker Cards */
+    .tpl-picker-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .tpl-thumb-card {
+      border: 2px solid #e2e8f0;
+      border-radius: 12px;
+      padding: 8px;
+      background: #f8fafc;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .tpl-thumb-card:hover { border-color: #818cf8; background: #fff; }
+    .tpl-thumb-card.active {
+      border-color: #4f46e5;
+      background: #eef2ff;
+      box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.14);
+    }
+    .tpl-thumb-preview {
+      height: 58px;
+      border-radius: 8px;
+      background: #fff;
+      border: 1px solid #cbd5e1;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 11px;
+      color: #64748b;
+    }
+    .tpl-thumb-preview img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    .tpl-thumb-actions {
+      display: flex;
+      gap: 4px;
+      flex-wrap: wrap;
+      margin-top: auto;
+    }
+
+    /* Visual Template Studio Modal */
+    .studio-modal {
+      width: min(1220px, 100%);
+      max-height: 94vh;
+      background: #fff;
+      border-radius: 16px;
+      border: 1px solid #cbd5e1;
+      box-shadow: 0 24px 60px rgba(15, 23, 42, 0.35);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .studio-header {
+      background: #0f172a;
+      color: #fff;
+      padding: 12px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .studio-body {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(320px, 0.95fr);
+      overflow: hidden;
+      flex: 1;
+      min-height: 480px;
+    }
+    .studio-canvas-pane {
+      background: #e2e8f0;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      overflow: auto;
+      align-items: center;
+    }
+    .studio-toolbar {
+      width: 100%;
+      background: #fff;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      padding: 8px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .studio-stage-wrap {
+      flex: 1;
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: auto;
+      padding: 16px;
+    }
+    .studio-stage-box {
+      position: relative;
+      box-shadow: 0 14px 35px rgba(15, 23, 42, 0.2);
+      border-radius: 4px;
+      background: #fff;
+    }
+    .studio-el {
+      position: absolute;
+      z-index: 3;
+      cursor: move;
+      border: 1.5px dashed rgba(79, 70, 229, 0.65);
+      background: rgba(79, 70, 229, 0.06);
+      box-sizing: border-box;
+      display: flex;
+      align-items: center;
+    }
+    .studio-el.selected {
+      border: 2px solid #4f46e5;
+      background: rgba(79, 70, 229, 0.12);
+      box-shadow: 0 0 0 2px rgba(79, 70, 229, 0.25);
+      z-index: 4;
+    }
+    .resize-handle {
+      position: absolute;
+      width: 10px;
+      height: 10px;
+      background: #4f46e5;
+      border: 1.5px solid #fff;
+      border-radius: 50%;
+      z-index: 6;
+      display: none;
+    }
+    .studio-el.selected .resize-handle { display: block; }
+    .resize-handle.nw { top: -5px; left: -5px; cursor: nwse-resize; }
+    .resize-handle.ne { top: -5px; right: -5px; cursor: nesw-resize; }
+    .resize-handle.sw { bottom: -5px; left: -5px; cursor: nesw-resize; }
+    .resize-handle.se { bottom: -5px; right: -5px; cursor: nwse-resize; }
+    .snap-guide-v, .snap-guide-h {
+      position: absolute;
+      z-index: 5;
+      pointer-events: none;
+      display: none;
+    }
+    .snap-guide-v { top: 0; bottom: 0; left: 50%; width: 1px; border-left: 1px dashed #ef4444; }
+    .snap-guide-h { left: 0; right: 0; top: 50%; height: 1px; border-top: 1px dashed #ef4444; }
+    .studio-inspector {
+      border-right: 1px solid #e2e8f0;
+      background: #fff;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .studio-tabs {
+      display: flex;
+      border-bottom: 1px solid #e2e8f0;
+      background: #f8fafc;
+    }
+    .studio-tab-btn {
+      flex: 1;
+      border: none;
+      background: transparent;
+      padding: 10px 8px;
+      font-weight: 700;
+      font-size: 12px;
+      color: #475569;
+      cursor: pointer;
+      border-bottom: 2px solid transparent;
+    }
+    .studio-tab-btn.active {
+      color: #4f46e5;
+      background: #fff;
+      border-bottom-color: #4f46e5;
+    }
+    .studio-tab-pane {
+      padding: 12px 14px;
+      overflow-y: auto;
+      flex: 1;
+    }
+    .el-list-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 6px 8px;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      margin-bottom: 5px;
+      cursor: pointer;
+      font-size: 12px;
+      background: #f8fafc;
+    }
+    .el-list-row.active {
+      border-color: #4f46e5;
+      background: #eef2ff;
+      font-weight: 700;
+    }
+    .studio-footer {
+      padding: 10px 16px;
+      border-top: 1px solid #e2e8f0;
+      background: #f8fafc;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .mini-sheet-box {
+      background: #fff;
+      border: 1px solid #cbd5e1;
+      padding: 10px;
+      border-radius: 8px;
+      display: grid;
+      gap: 4px;
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
+    }
+    @media (max-width: 960px) {
+      .studio-body { grid-template-columns: 1fr; overflow-y: auto; }
+      .studio-inspector { border-right: none; border-top: 1px solid #e2e8f0; max-height: 420px; }
     }
     .voucher-grid-40 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
     .voucher-grid-30 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
@@ -2267,14 +2898,29 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       .kpi-grid-5 { grid-template-columns: 1fr; }
     }
     @media print {
-      @page { size: A4 portrait; margin: 5mm; }
       .sidebar, .sidebar-backdrop, .menu-toggle-btn, .sidebar-close-btn, .topbar, .no-print, #toast-box, .modal-backdrop { display: none !important; }
       body { background: #fff; display: block !important; overflow: visible !important; }
       .content { padding: 0 !important; overflow: visible !important; }
-      .a4-sheet { border: none; margin: 0; padding: 0; page-break-after: always; break-after: page; }
+      #print-preview-container, #print-preview-container * {
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
+      }
+      .a4-sheet {
+        border: none !important;
+        margin: 0 auto !important;
+        border-radius: 0 !important;
+        box-shadow: none !important;
+        page-break-after: always;
+        break-after: page;
+      }
+      .a4-sheet:last-child {
+        page-break-after: auto;
+        break-after: auto;
+      }
+      body.calibration-print-mode .a4-sheet:not(:first-of-type) { display: none !important; }
+      body.calibration-print-mode .tpl-card-cell:not(:first-child) { display: none !important; }
       .voucher-grid-40 { grid-template-columns: repeat(4, 1fr) !important; }
       .voucher-grid-30 { grid-template-columns: repeat(3, 1fr) !important; }
-      .v-card { height: 26.8mm !important; min-height: 26.8mm !important; }
     }
   </style>
 </head>
@@ -2575,7 +3221,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
               <div class="form-grid">
                 <div class="field">
                   <label>الباقة / السرعة (Profile)</label>
-                  <select id="gen-profile"></select>
+                  <select id="gen-profile" onchange="onGenProfileChange()"></select>
                 </div>
                 <div class="field">
                   <label>عدد الكروت المطلوبة (Quantity)</label>
@@ -2612,34 +3258,83 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           </div>
 
           <div class="card">
-            <div class="card-title">🖨️ تخصيص تصميم الكرت المطبوع (A4)</div>
-            <div class="field">
-              <label>اسم الشبكة على الكرت</label>
-              <input type="text" id="brand-name" value="شبكة النور هوت سبوت" oninput="renderPrintPreview()" />
+            <div class="card-title" style="justify-content:space-between;">
+              <span>🎨 قوالب الطباعة والتخصيص المرن (A4)</span>
+              <button type="button" class="btn btn-primary btn-xs" onclick="openTemplateStudio(null)">
+                + قالب جديد / رفع صورة
+              </button>
             </div>
-            <div class="field">
-              <label>رابط الدخول (لرمز QR التلقائي)</label>
-              <input type="text" id="brand-url" dir="ltr" value="http://wifi.lan/login" oninput="renderPrintPreview()" />
-              <div style="font-size:11px; color:#64748b; margin-top:4px;">أدخل رابط صفحة الدخول الفعلية في المايكروتك (DNS Name أو IP البوابة مثل http://10.5.50.1/login)</div>
+
+            <div id="tpl-picker-list" class="tpl-picker-list"></div>
+
+            <div id="tpl-quick-bar" style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:10px; margin-bottom:10px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
+                <div style="font-size:12px; font-weight:800; color:#1e293b;">
+                  القالب النشط: <span id="active-tpl-name" style="color:#4338ca;">-</span>
+                </div>
+                <span id="active-tpl-metrics" class="mono" style="font-size:11px; color:#64748b;"></span>
+              </div>
+
+              <div class="form-grid" style="gap:8px; margin-bottom:6px;">
+                <div class="field" style="margin-bottom:0;">
+                  <label>اتجاه الورقة (A4)</label>
+                  <select id="quick-tpl-orientation" onchange="onQuickTemplateOptionChange()">
+                    <option value="portrait">A4 طولي (Portrait)</option>
+                    <option value="landscape">A4 عرضي (Landscape)</option>
+                  </select>
+                </div>
+                <div class="field" style="margin-bottom:0; display:flex; align-items:flex-end;">
+                  <label style="display:flex; align-items:center; gap:6px; margin:0; padding:8px 0; cursor:pointer;">
+                    <input type="checkbox" id="quick-tpl-cutmarks" onchange="onQuickTemplateOptionChange()" style="width:16px; height:16px;" />
+                    <span>إظهار علامات القص</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="field" style="margin-bottom:6px;">
+                <label>رابط الدخول (لرمز QR التلقائي)</label>
+                <input type="text" id="brand-url" dir="ltr" value="http://10.0.0.1/login.html?username={{username}}&password={{password}}" oninput="onQuickQrUrlInput()" />
+                <div style="font-size:11px; color:#64748b; margin-top:3px;">يمكنك استخدام المتغيرات <span class="mono">{{username}}</span> و<span class="mono">{{password}}</span> داخل الرابط</div>
+              </div>
+
+              <div id="classic-brand-fields" style="display:none;">
+                <div class="form-grid" style="gap:8px; margin-top:6px;">
+                  <div class="field" style="margin-bottom:0;">
+                    <label>اسم الشبكة على الكرت</label>
+                    <input type="text" id="brand-name" value="شبكة صبر ماكس" oninput="renderPrintPreview()" />
+                  </div>
+                  <div class="field" style="margin-bottom:0;">
+                    <label>رقم الدعم الفني</label>
+                    <input type="text" id="brand-phone" value="770034372" oninput="renderPrintPreview()" />
+                  </div>
+                </div>
+                <div class="form-grid" style="gap:8px; margin-top:6px;">
+                  <div class="field" style="margin-bottom:0;">
+                    <label>عدد الكروت في صفحة A4</label>
+                    <select id="brand-perpage" onchange="onClassicPerPageChange()">
+                      <option value="40">40 كرت (4 × 10)</option>
+                      <option value="30">30 كرت (3 × 10)</option>
+                      <option value="24">24 كرت (3 × 8)</option>
+                    </select>
+                  </div>
+                  <div class="field" style="margin-bottom:0; display:flex; align-items:flex-end;">
+                    <label style="display:flex; align-items:center; gap:6px; margin:0; padding:8px 0; cursor:pointer;">
+                      <input type="checkbox" id="brand-qr" checked onchange="renderPrintPreview()" style="width:16px; height:16px;" />
+                      <span>إظهار رمز QR</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
             </div>
-            <div class="field">
-              <label>رقم الدعم الفني</label>
-              <input type="text" id="brand-phone" value="0501112222" oninput="renderPrintPreview()" />
+
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-emerald" style="flex:1;" onclick="printCurrentBatch(false)">
+                🖨️ طباعة الدفعة الآن (A4)
+              </button>
+              <button type="button" class="btn btn-light" onclick="printCurrentBatch(true)" title="يطبع كرتاً واحداً فقط للتأكد من تطابق المقاسات قبل طباعة الدفعة">
+                🧪 معايرة (كرت واحد)
+              </button>
             </div>
-            <div class="field">
-              <label>عدد الكروت في صفحة A4</label>
-              <select id="brand-perpage" onchange="renderPrintPreview()">
-                <option value="40">40 كرت في صفحة A4 (4 أعمدة × 10 صفوف)</option>
-                <option value="30">30 كرت في صفحة A4 (3 أعمدة × 10 صفوف)</option>
-              </select>
-            </div>
-            <div class="field" style="display:flex; align-items:center; gap:8px; margin-top:8px;">
-              <input type="checkbox" id="brand-qr" checked onchange="renderPrintPreview()" style="width:16px; height:16px;" />
-              <label style="margin:0; cursor:pointer;" for="brand-qr">إظهار رمز QR للدخول السريع</label>
-            </div>
-            <button type="button" class="btn btn-emerald btn-block" onclick="window.print()" style="margin-top:10px;">
-              🖨️ طباعة الدفعة الآن (A4)
-            </button>
           </div>
         </div>
 
@@ -2969,12 +3664,209 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     </div>
   </div>
 
+  <!-- ===================================================================== -->
+  <!-- VISUAL VOUCHER TEMPLATE STUDIO MODAL                                  -->
+  <!-- ===================================================================== -->
+  <div class="modal-backdrop" id="template-studio-modal" onclick="if(event.target===this) closeTemplateStudio()">
+    <div class="studio-modal">
+      <div class="studio-header">
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+          <strong id="studio-modal-title" style="font-size:15px;">🎨 استوديو تصميم قالب الكرت</strong>
+          <span id="studio-clone-hint" class="tag tag-amber" style="display:none;">نسخة جديدة — ارفع صورة الفئة واربط الباقة</span>
+        </div>
+        <div style="display:flex; align-items:center; gap:8px;">
+          <input type="file" id="studio-image-file-input" accept="image/png,image/jpeg,image/webp" style="display:none;" onchange="handleStudioImageSelected(event)" />
+          <button type="button" class="btn btn-primary btn-xs" onclick="document.getElementById('studio-image-file-input').click()">
+            🖼️ رفع / تبديل صورة القالب
+          </button>
+          <button type="button" class="um-close" onclick="closeTemplateStudio()">✕</button>
+        </div>
+      </div>
+
+      <div class="studio-body">
+        <!-- Interactive Canvas Pane -->
+        <div class="studio-canvas-pane">
+          <div class="studio-toolbar">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <label style="font-weight:700;">التكبير:</label>
+              <input type="range" id="studio-zoom-range" min="60" max="160" value="100" oninput="onStudioZoomChange(this.value)" />
+              <span id="studio-zoom-label" class="mono">100%</span>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span id="studio-card-mm-readout" class="mono" style="color:#4338ca; font-weight:700;"></span>
+              <button type="button" class="btn btn-light btn-xs" id="studio-grid-toggle-btn" onclick="toggleStudioMiniSheet()">
+                📄 معاينة الورقة A4
+              </button>
+            </div>
+          </div>
+
+          <div class="studio-stage-wrap" id="studio-stage-wrap">
+            <div id="studio-stage-container"></div>
+          </div>
+
+          <div style="width:100%; font-size:11.5px; color:#475569; text-align:center;">
+            💡 اسحب العناصر بالماوس أو حرّكها بالأسهم (<span class="mono">0.2%</span>) أو <span class="mono">Shift + الأسهم</span> (<span class="mono">1%</span>) لضبط التطابق الدقيق فوق خانات التصميم.
+          </div>
+        </div>
+
+        <!-- Inspector Sidebar -->
+        <div class="studio-inspector">
+          <div class="studio-tabs">
+            <button type="button" class="studio-tab-btn active" id="st-tab-btn-general" onclick="switchStudioTab('general')">1) القالب والباقة</button>
+            <button type="button" class="studio-tab-btn" id="st-tab-btn-elements" onclick="switchStudioTab('elements')">2) العناصر والخط</button>
+            <button type="button" class="studio-tab-btn" id="st-tab-btn-page" onclick="switchStudioTab('page')">3) الورقة والشبكة</button>
+          </div>
+
+          <!-- Tab 1: General & Profile Linking -->
+          <div class="studio-tab-pane" id="st-tab-general">
+            <div class="field">
+              <label>اسم القالب</label>
+              <input type="text" id="st-name" placeholder="مثال: صبر ماكس - 300 ريال" oninput="studioDraft.name = this.value" />
+            </div>
+            <div class="field">
+              <label>نوع القالب</label>
+              <select id="st-mode" onchange="onStudioModeChange(this.value)">
+                <option value="IMAGE_OVERLAY">قالب صورة جاهزة (Image Overlay)</option>
+                <option value="CLASSIC_CARD">قالب مرن بدون خلفية (Classic Card)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>ربط تلقائي بالباقة (Auto-Match Profile)</label>
+              <select id="st-default-profile" onchange="studioDraft.default_profile_id = this.value ? Number(this.value) : null">
+                <option value="">-- بدون ربط تلقائي --</option>
+              </select>
+              <div style="font-size:11px; color:#64748b; margin-top:3px;">عند اختيار هذه الباقة في صفحة التوليد سيتم تفعيل هذا القالب تلقائياً.</div>
+            </div>
+            <div class="field" id="st-is-default-wrap" style="display:flex; align-items:center; gap:8px;">
+              <input type="checkbox" id="st-is-default" onchange="studioDraft.is_default = this.checked" style="width:16px; height:16px;" />
+              <label for="st-is-default" style="margin:0; cursor:pointer;">تعيين كقالب افتراضي للنظام</label>
+            </div>
+            <div class="field" style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-primary btn-xs" onclick="document.getElementById('studio-image-file-input').click()">
+                🖼️ اختيار / تغيير الصورة (PNG/JPG/WebP)
+              </button>
+              <button type="button" class="btn btn-light btn-xs" onclick="clearStudioImage()">
+                🧹 إزالة الصورة
+              </button>
+            </div>
+            <div class="form-grid" style="gap:8px; margin-top:8px;">
+              <div class="field">
+                <label>اسم الشبكة (للعناصر النصية)</label>
+                <input type="text" id="st-network-name" oninput="studioDraft.layout.card.networkName = this.value; renderStudioCanvas();" />
+              </div>
+              <div class="field">
+                <label>رقم الدعم (للعناصر النصية)</label>
+                <input type="text" id="st-support-phone" oninput="studioDraft.layout.card.supportPhone = this.value; renderStudioCanvas();" />
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 2: Elements & Typography -->
+          <div class="studio-tab-pane" id="st-tab-elements" style="display:none;">
+            <div style="font-size:11.5px; font-weight:700; color:#475569; margin-bottom:6px;">تفعيل / تحديد العناصر على الكرت:</div>
+            <div id="studio-elements-list" style="margin-bottom:10px;"></div>
+            <div id="studio-selected-props" style="border-top:1px solid #e2e8f0; padding-top:10px;"></div>
+          </div>
+
+          <!-- Tab 3: Page & Grid -->
+          <div class="studio-tab-pane" id="st-tab-page" style="display:none;">
+            <div class="field">
+              <label>تجهيزات سريعة للشبكة (Presets)</label>
+              <div style="display:flex; gap:4px; flex-wrap:wrap;">
+                <button type="button" class="btn btn-light btn-xs" onclick="applyStudioGridPreset(3,8,'portrait')">3×8 طولي (24)</button>
+                <button type="button" class="btn btn-light btn-xs" onclick="applyStudioGridPreset(3,9,'portrait')">3×9 طولي (27)</button>
+                <button type="button" class="btn btn-light btn-xs" onclick="applyStudioGridPreset(4,7,'landscape')">4×7 عرضي (28)</button>
+                <button type="button" class="btn btn-light btn-xs" onclick="applyStudioGridPreset(4,8,'portrait')">4×8 طولي (32)</button>
+                <button type="button" class="btn btn-light btn-xs" onclick="applyStudioGridPreset(4,10,'portrait')">4×10 طولي (40)</button>
+              </div>
+            </div>
+
+            <div class="form-grid" style="gap:8px;">
+              <div class="field">
+                <label>اتجاه صفحة A4</label>
+                <select id="st-orientation" onchange="studioDraft.layout.page.orientation = this.value; renderStudioCanvas(); updateStudioMetricsUI();">
+                  <option value="portrait">طولي (Portrait 210×297mm)</option>
+                  <option value="landscape">عرضي (Landscape 297×210mm)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>تناسب أبعاد البطاقة</label>
+                <select id="st-fit-mode" onchange="studioDraft.layout.page.fitMode = this.value; renderStudioCanvas(); updateStudioMetricsUI();">
+                  <option value="ASPECT_LOCKED">الحفاظ على نسبة الصورة (موصى به)</option>
+                  <option value="FILL_GRID">ملء كامل الخلية (Fill Grid)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>عدد الأعمدة (Cols)</label>
+                <input type="number" id="st-cols" min="1" max="8" onchange="studioDraft.layout.page.cols = Math.max(1, Math.min(8, Number(this.value)||3)); renderStudioCanvas(); updateStudioMetricsUI();" />
+              </div>
+              <div class="field">
+                <label>عدد الصفوف (Rows)</label>
+                <input type="number" id="st-rows" min="1" max="15" onchange="studioDraft.layout.page.rows = Math.max(1, Math.min(15, Number(this.value)||8)); renderStudioCanvas(); updateStudioMetricsUI();" />
+              </div>
+              <div class="field">
+                <label>هامش علوي/سفلي (mm)</label>
+                <input type="number" id="st-margin-y" min="0" max="25" step="0.5" onchange="const v=Number(this.value)||0; studioDraft.layout.page.marginTopMm=v; studioDraft.layout.page.marginBottomMm=v; renderStudioCanvas(); updateStudioMetricsUI();" />
+              </div>
+              <div class="field">
+                <label>هامش يمين/يسار (mm)</label>
+                <input type="number" id="st-margin-x" min="0" max="25" step="0.5" onchange="const v=Number(this.value)||0; studioDraft.layout.page.marginLeftMm=v; studioDraft.layout.page.marginRightMm=v; renderStudioCanvas(); updateStudioMetricsUI();" />
+              </div>
+              <div class="field">
+                <label>الفجوة الأفقية (mm)</label>
+                <input type="number" id="st-gap-x" min="0" max="15" step="0.5" onchange="studioDraft.layout.page.gapXMm = Math.max(0, Number(this.value)||0); renderStudioCanvas(); updateStudioMetricsUI();" />
+              </div>
+              <div class="field">
+                <label>الفجوة العمودية (mm)</label>
+                <input type="number" id="st-gap-y" min="0" max="15" step="0.5" onchange="studioDraft.layout.page.gapYMm = Math.max(0, Number(this.value)||0); renderStudioCanvas(); updateStudioMetricsUI();" />
+              </div>
+              <div class="field">
+                <label>نمط حدود الكرت</label>
+                <select id="st-border-style" onchange="studioDraft.layout.card.borderStyle = this.value; renderStudioCanvas();">
+                  <option value="none">بدون إطار (للقوالب الجاهزة)</option>
+                  <option value="dashed">إطار متقطع للقص (Dashed)</option>
+                  <option value="solid">إطار متصل (Solid)</option>
+                </select>
+              </div>
+              <div class="field" style="display:flex; align-items:flex-end;">
+                <label style="display:flex; align-items:center; gap:6px; margin:0; padding:8px 0; cursor:pointer;">
+                  <input type="checkbox" id="st-cut-marks" onchange="studioDraft.layout.page.showCutMarks = this.checked; renderStudioCanvas();" style="width:16px; height:16px;" />
+                  <span>علامات القص بالزوايا (+)</span>
+                </label>
+              </div>
+            </div>
+            <div id="st-page-summary" class="warn-box" style="background:#eef2ff; border-color:#c7d2fe; color:#312e81; margin-top:6px;"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="studio-footer">
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button type="button" class="btn btn-primary" onclick="saveStudioTemplate(false)">💾 حفظ القالب</button>
+          <button type="button" class="btn btn-amber" onclick="saveStudioTemplate(true)">📋 حفظ كقالب جديد (نسخة)</button>
+        </div>
+        <button type="button" class="btn btn-light" onclick="closeTemplateStudio()">إغلاق</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     let currentTab = 'dashboard';
     let currentActorId = 1;
     let currentCardsStatusFilter = 'ALL';
     let currentPrintableBatch = null;
     let currentProfiles = [];
+    let currentTemplates = [];
+    let activeTemplateId = null;
+    let studioDraft = null;
+    let studioSelectedElId = 'el_pin';
+    let studioZoom = 100;
+    let studioMiniSheet = false;
+    let studioPendingImageDataUrl = null;
+    let studioActiveTab = 'general';
+    let studioIsClonePrompt = false;
+    const qrSvgCache = new Map();
+    const DEFAULT_QR_URL_TEMPLATE = 'http://10.0.0.1/login.html?username={{username}}&password={{password}}';
     let activeModalUsername = null;
     let showModalSessions = false;
 
@@ -3100,12 +3992,36 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       if (e.key === 'Escape') {
         closeSidebar();
         closeOpenResetMenus();
+        const tplModal = document.getElementById('template-studio-modal');
+        if (tplModal && tplModal.classList.contains('open')) { closeTemplateStudio(); return; }
         const modal = document.getElementById('user-details-modal');
         if (modal && modal.classList.contains('open')) closeUserModal();
         const bulkModal = document.getElementById('bulk-confirm-modal');
         if (bulkModal && bulkModal.classList.contains('open')) closeBulkConfirmModal();
         const cleanModal = document.getElementById('expired-cleanup-modal');
         if (cleanModal && cleanModal.classList.contains('open')) closeExpiredCleanupModal();
+      }
+      const tplModal = document.getElementById('template-studio-modal');
+      if (tplModal && tplModal.classList.contains('open') && studioDraft && studioSelectedElId) {
+        const tag = (document.activeElement && document.activeElement.tagName) || '';
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        const step = e.shiftKey ? 1 : 0.2;
+        let dx = 0;
+        let dy = 0;
+        if (e.key === 'ArrowLeft') dx = -step;
+        else if (e.key === 'ArrowRight') dx = step;
+        else if (e.key === 'ArrowUp') dy = -step;
+        else if (e.key === 'ArrowDown') dy = step;
+        if (dx !== 0 || dy !== 0) {
+          e.preventDefault();
+          const el = (studioDraft.layout.elements || []).find((item) => item.id === studioSelectedElId);
+          if (el) {
+            el.xPct = clampNum(Number(el.xPct) + dx, 0, Math.max(0, 100 - Number(el.wPct)));
+            el.yPct = clampNum(Number(el.yPct) + dy, 0, Math.max(0, 100 - Number(el.hPct)));
+            renderStudioCanvas();
+            syncSelectedElementNumericInputs();
+          }
+        }
       }
     });
 
@@ -4218,10 +5134,459 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       }
     }
 
+    function escapeHtml(str) {
+      return String(str == null ? '' : str)
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&#39;');
+    }
+
+    function clampNum(val, min, max) {
+      const n = Number(val);
+      if (Number.isNaN(n)) return min;
+      return Math.max(min, Math.min(max, Math.round(n * 100) / 100));
+    }
+
+    function createClientDefaultLayout(mode) {
+      const isClassic = mode === 'CLASSIC_CARD';
+      return {
+        version: 1,
+        page: {
+          size: 'A4',
+          orientation: 'portrait',
+          marginTopMm: 6,
+          marginRightMm: 6,
+          marginBottomMm: 6,
+          marginLeftMm: 6,
+          cols: isClassic ? 4 : 3,
+          rows: isClassic ? 10 : 9,
+          gapXMm: 2,
+          gapYMm: 2,
+          showCutMarks: !isClassic,
+          fitMode: isClassic ? 'FILL_GRID' : 'ASPECT_LOCKED'
+        },
+        card: {
+          networkName: 'شبكة صبر ماكس',
+          supportPhone: '770034372',
+          backgroundColor: '#ffffff',
+          borderRadiusMm: 1.5,
+          borderColor: '#cbd5e1',
+          borderStyle: isClassic ? 'dashed' : 'none',
+          codeGrouping: 'NONE'
+        },
+        qrConfig: {
+          contentMode: 'AUTO_LOGIN_URL',
+          customUrlTemplate: DEFAULT_QR_URL_TEMPLATE,
+          wifiSsid: '',
+          wifiEncryption: 'nopass',
+          wifiPassword: ''
+        },
+        elements: [
+          { id: 'el_qr', type: 'qr', visible: true, xPct: isClassic ? 67 : 24.5, yPct: isClassic ? 24 : 27, wPct: isClassic ? 28 : 18.5, hPct: isClassic ? 52 : 45, fgColor: '#0f172a', bgColor: '#ffffff', qrMargin: 1, ecc: 'M' },
+          { id: 'el_pin', type: 'username', visible: true, xPct: isClassic ? 4 : 47, yPct: isClassic ? 40 : 50, wPct: isClassic ? 60 : 29, hPct: isClassic ? 26 : 18, fontFamily: 'Cairo, Tahoma, monospace', fontSizeCqw: isClassic ? 6.8 : 5.5, fontWeight: '800', color: '#0b2545', bgColor: isClassic ? '#f1f5f9' : 'transparent', align: 'center', direction: 'ltr', letterSpacingEm: 0.06, prefixText: '', suffixText: '' },
+          { id: 'el_pass', type: 'password', visible: false, xPct: isClassic ? 4 : 47, yPct: isClassic ? 64 : 69, wPct: isClassic ? 60 : 29, hPct: isClassic ? 16 : 12, fontFamily: 'monospace', fontSizeCqw: 4.2, fontWeight: '700', color: '#334155', bgColor: 'transparent', align: 'center', direction: 'ltr', letterSpacingEm: 0.04, prefixText: 'كلمة المرور: ', suffixText: '' },
+          { id: 'el_serial', type: 'serial', visible: isClassic, xPct: isClassic ? 4 : 70, yPct: isClassic ? 84 : 86, wPct: isClassic ? 46 : 24, hPct: isClassic ? 12 : 10, fontFamily: 'monospace', fontSizeCqw: isClassic ? 3.2 : 2.8, fontWeight: '600', color: '#64748b', bgColor: 'transparent', align: isClassic ? 'left' : 'right', direction: 'ltr', letterSpacingEm: 0, prefixText: '', suffixText: '' },
+          { id: 'el_profile', type: 'profile_name', visible: isClassic, xPct: 4, yPct: 22, wPct: 60, hPct: 16, fontFamily: 'Cairo, Tahoma, sans-serif', fontSizeCqw: 4.0, fontWeight: '700', color: '#475569', bgColor: 'transparent', align: 'right', direction: 'rtl', letterSpacingEm: 0, prefixText: '', suffixText: '' },
+          { id: 'el_price', type: 'price', visible: isClassic, xPct: 4, yPct: 4, wPct: 24, hPct: 15, fontFamily: 'Cairo, Tahoma, sans-serif', fontSizeCqw: 4.0, fontWeight: '800', color: '#ffffff', bgColor: '#0f172a', align: 'center', direction: 'rtl', letterSpacingEm: 0, prefixText: '', suffixText: ' ر.س' },
+          { id: 'el_data', type: 'data_limit', visible: false, xPct: 4, yPct: 48, wPct: 22, hPct: 14, fontFamily: 'Cairo, Tahoma, sans-serif', fontSizeCqw: 4.2, fontWeight: '800', color: '#0f172a', bgColor: 'transparent', align: 'center', direction: 'rtl', letterSpacingEm: 0, prefixText: '', suffixText: '' },
+          { id: 'el_validity', type: 'validity', visible: false, xPct: 4, yPct: 68, wPct: 22, hPct: 14, fontFamily: 'Cairo, Tahoma, sans-serif', fontSizeCqw: 3.8, fontWeight: '700', color: '#334155', bgColor: 'transparent', align: 'center', direction: 'rtl', letterSpacingEm: 0, prefixText: 'الصلاحية: ', suffixText: '' },
+          { id: 'el_speed', type: 'speed_limit', visible: false, xPct: 30, yPct: 78, wPct: 30, hPct: 12, fontFamily: 'monospace', fontSizeCqw: 3.4, fontWeight: '700', color: '#4338ca', bgColor: 'transparent', align: 'center', direction: 'ltr', letterSpacingEm: 0, prefixText: '', suffixText: '' },
+          { id: 'el_custom', type: 'custom_text', visible: isClassic, xPct: isClassic ? 30 : 4, yPct: isClassic ? 4 : 84, wPct: isClassic ? 66 : 40, hPct: isClassic ? 15 : 12, fontFamily: 'Cairo, Tahoma, sans-serif', fontSizeCqw: isClassic ? 4.3 : 3.4, fontWeight: '800', color: '#0f172a', bgColor: 'transparent', align: isClassic ? 'right' : 'center', direction: 'rtl', letterSpacingEm: 0, prefixText: '', suffixText: '', customText: isClassic ? '{{networkName}}' : 'دعم فني: 770034372' }
+        ]
+      };
+    }
+
+    function normalizeTemplateObject(tpl) {
+      const mode = tpl && tpl.mode === 'CLASSIC_CARD' ? 'CLASSIC_CARD' : 'IMAGE_OVERLAY';
+      const def = createClientDefaultLayout(mode);
+      const rawLayout = (tpl && tpl.layout) || {};
+      const page = Object.assign({}, def.page, rawLayout.page || {});
+      const card = Object.assign({}, def.card, rawLayout.card || {});
+      const qrConfig = Object.assign({}, def.qrConfig, rawLayout.qrConfig || {});
+      const incomingEls = Array.isArray(rawLayout.elements) ? rawLayout.elements : [];
+      const mergedEls = def.elements.map((defEl) => {
+        const found = incomingEls.find((e) => e.id === defEl.id || e.type === defEl.type);
+        return found ? Object.assign({}, defEl, found) : Object.assign({}, defEl);
+      });
+      incomingEls.forEach((inc) => {
+        if (!mergedEls.some((m) => m.id === inc.id)) {
+          mergedEls.push(Object.assign({}, inc));
+        }
+      });
+      return Object.assign({}, tpl || {}, {
+        mode,
+        layout: {
+          version: 1,
+          page,
+          card,
+          qrConfig,
+          elements: mergedEls,
+        },
+      });
+    }
+
+    function getActiveTemplate() {
+      const found = currentTemplates.find((t) => Number(t.id) === Number(activeTemplateId));
+      if (found) return normalizeTemplateObject(found);
+      if (currentTemplates.length > 0) {
+        const def = currentTemplates.find((t) => t.is_default) || currentTemplates[0];
+        activeTemplateId = def.id;
+        return normalizeTemplateObject(def);
+      }
+      return normalizeTemplateObject({
+        id: 0,
+        name: 'القالب الافتراضي المرن',
+        mode: 'CLASSIC_CARD',
+        layout: createClientDefaultLayout('CLASSIC_CARD'),
+      });
+    }
+
+    function generateQrSvg(text, opts) {
+      const options = opts || {};
+      const ecc = options.ecc || 'M';
+      const margin = Math.max(0, Math.min(4, Number(options.qrMargin != null ? options.qrMargin : 1)));
+      const fg = options.fgColor || '#0f172a';
+      const bg = options.bgColor || '#ffffff';
+      const cacheKey = text + '|' + ecc + '|' + margin + '|' + fg + '|' + bg;
+      if (qrSvgCache.has(cacheKey)) return qrSvgCache.get(cacheKey);
+
+      if (typeof window.qrcode !== 'function') {
+        return '<svg viewBox="0 0 21 21" preserveAspectRatio="xMidYMid meet"><rect width="21" height="21" fill="#f1f5f9"/></svg>';
+      }
+      if (window.qrcode.stringToBytesFuncs && window.qrcode.stringToBytesFuncs['UTF-8']) {
+        window.qrcode.stringToBytes = window.qrcode.stringToBytesFuncs['UTF-8'];
+      }
+      let qr;
+      try {
+        qr = window.qrcode(0, ecc);
+        qr.addData(String(text || ''));
+        qr.make();
+      } catch {
+        qr = window.qrcode(0, 'L');
+        qr.addData(String(text || '').slice(0, 120));
+        qr.make();
+      }
+      const count = qr.getModuleCount();
+      const total = count + margin * 2;
+      let pathD = '';
+      for (let r = 0; r < count; r++) {
+        for (let c = 0; c < count; c++) {
+          if (qr.isDark(r, c)) {
+            pathD += 'M' + (c + margin) + ',' + (r + margin) + 'h1v1h-1z';
+          }
+        }
+      }
+      const bgRect = bg && bg !== 'transparent'
+        ? '<rect width="' + total + '" height="' + total + '" fill="' + escapeHtml(bg) + '"/>'
+        : '';
+      const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + total + ' ' + total + '" preserveAspectRatio="xMidYMid meet" shape-rendering="crispEdges">' +
+        bgRect +
+        '<path d="' + pathD + '" fill="' + escapeHtml(fg) + '"/>' +
+        '</svg>';
+      if (qrSvgCache.size > 2000) qrSvgCache.clear();
+      qrSvgCache.set(cacheKey, svg);
+      return svg;
+    }
+
+    function buildQrContent(card, template) {
+      const qrCfg = (template.layout && template.layout.qrConfig) || {};
+      const mode = qrCfg.contentMode || 'AUTO_LOGIN_URL';
+      if (mode === 'RAW_PIN') {
+        return String(card.username || '');
+      }
+      if (mode === 'WIFI') {
+        const ssid = String(qrCfg.wifiSsid || (template.layout.card && template.layout.card.networkName) || 'Hotspot');
+        const enc = String(qrCfg.wifiEncryption || 'nopass');
+        const pass = String(qrCfg.wifiPassword || '');
+        return 'WIFI:T:' + enc + ';S:' + ssid + ';P:' + pass + ';;';
+      }
+      let urlTpl = String(qrCfg.customUrlTemplate || DEFAULT_QR_URL_TEMPLATE).trim();
+      if (!urlTpl) urlTpl = DEFAULT_QR_URL_TEMPLATE;
+      const uEnc = encodeURIComponent(card.username || '');
+      const pEnc = encodeURIComponent(card.cleartextPassword || '');
+      if (urlTpl.includes('{{username}}') || urlTpl.includes('{{password}}')) {
+        return urlTpl.split('{{username}}').join(uEnc).split('{{password}}').join(pEnc);
+      }
+      const sep = urlTpl.includes('?') ? '&' : '?';
+      return urlTpl + sep + 'username=' + uEnc + '&password=' + pEnc;
+    }
+
+    function formatCardCode(code, grouping) {
+      const raw = String(code || '');
+      if (!grouping || grouping === 'NONE') return raw;
+      const sep = grouping === 'DASH_4' ? '-' : ' ';
+      let out = '';
+      for (let i = 0; i < raw.length; i += 4) {
+        if (i > 0) out += sep;
+        out += raw.slice(i, i + 4);
+      }
+      return out;
+    }
+
+    function computeSheetMetrics(template) {
+      const page = (template.layout && template.layout.page) || {};
+      const orientation = page.orientation === 'landscape' ? 'landscape' : 'portrait';
+      const pageW = orientation === 'landscape' ? 297 : 210;
+      const pageH = orientation === 'landscape' ? 210 : 297;
+      const cols = Math.max(1, Math.min(8, Number(page.cols) || 3));
+      const rows = Math.max(1, Math.min(15, Number(page.rows) || 9));
+      const marginTop = Math.max(0, Number(page.marginTopMm != null ? page.marginTopMm : 6));
+      const marginRight = Math.max(0, Number(page.marginRightMm != null ? page.marginRightMm : 6));
+      const marginBottom = Math.max(0, Number(page.marginBottomMm != null ? page.marginBottomMm : 6));
+      const marginLeft = Math.max(0, Number(page.marginLeftMm != null ? page.marginLeftMm : 6));
+      const gapX = Math.max(0, Number(page.gapXMm != null ? page.gapXMm : 2));
+      const gapY = Math.max(0, Number(page.gapYMm != null ? page.gapYMm : 2));
+
+      const availW = Math.max(20, pageW - marginLeft - marginRight - (cols - 1) * gapX);
+      const availH = Math.max(20, pageH - marginTop - marginBottom - (rows - 1) * gapY);
+      const cellW = availW / cols;
+      const cellH = availH / rows;
+
+      let cardWidthMm = cellW;
+      let cardHeightMm = cellH;
+      const fitMode = page.fitMode || 'ASPECT_LOCKED';
+      if (fitMode === 'ASPECT_LOCKED' && template.image_width && template.image_height) {
+        const aspect = Number(template.image_width) / Number(template.image_height);
+        if (aspect > 0) {
+          cardWidthMm = cellW;
+          cardHeightMm = cardWidthMm / aspect;
+          if (cardHeightMm > cellH) {
+            cardHeightMm = cellH;
+            cardWidthMm = cardHeightMm * aspect;
+          }
+        }
+      }
+      return {
+        orientation,
+        pageW,
+        pageH,
+        cols,
+        rows,
+        perPage: cols * rows,
+        marginTop,
+        marginRight,
+        marginBottom,
+        marginLeft,
+        gapX,
+        gapY,
+        cellW,
+        cellH,
+        cardWidthMm,
+        cardHeightMm,
+      };
+    }
+
+    function getElementDisplayText(el, card, batch, template) {
+      const cardCfg = (template.layout && template.layout.card) || {};
+      const brandName = (document.getElementById('brand-name') && template.mode === 'CLASSIC_CARD')
+        ? document.getElementById('brand-name').value
+        : (cardCfg.networkName || 'شبكة صبر ماكس');
+      const brandPhone = (document.getElementById('brand-phone') && template.mode === 'CLASSIC_CARD')
+        ? document.getElementById('brand-phone').value
+        : (cardCfg.supportPhone || '770034372');
+
+      let core = '';
+      if (el.type === 'username') {
+        core = formatCardCode(card.username, cardCfg.codeGrouping || 'NONE');
+      } else if (el.type === 'password') {
+        core = String(card.cleartextPassword || '');
+      } else if (el.type === 'serial') {
+        core = String(card.serialNumber || '');
+      } else if (el.type === 'profile_name') {
+        core = String(batch.profile_display_name || '');
+      } else if (el.type === 'price') {
+        core = batch.price != null ? String(batch.price) : '';
+      } else if (el.type === 'data_limit') {
+        const mb = Number(batch.data_limit_mb || 0);
+        core = mb > 0 ? (mb >= 1024 ? (Number.isInteger(mb / 1024) ? (mb / 1024) + ' GB' : (mb / 1024).toFixed(1) + ' GB') : mb + ' ميجا') : 'مفتوح';
+      } else if (el.type === 'validity') {
+        const days = Number(batch.validity_days || 0);
+        core = days > 0 ? days + (days === 1 ? ' يوم' : (days <= 10 ? ' أيام' : ' يوم')) : 'مفتوح';
+      } else if (el.type === 'speed_limit') {
+        core = String(batch.speed_limit || 'Queues');
+      } else if (el.type === 'custom_text') {
+        core = String(el.customText || '')
+          .split('{{networkName}}').join(brandName)
+          .split('{{supportPhone}}').join(brandPhone);
+      }
+      return String(el.prefixText || '') + core + String(el.suffixText || '');
+    }
+
+    function renderSingleCardInnerHtml(card, batch, template, isStudio) {
+      const cardCfg = (template.layout && template.layout.card) || {};
+      const elements = (template.layout && template.layout.elements) || [];
+      const bgImgSrc = template._previewImageSrc || template.image_path || '';
+      const bgHtml = (template.mode === 'IMAGE_OVERLAY' && bgImgSrc)
+        ? '<img class="tpl-card-bg" src="' + escapeHtml(bgImgSrc) + '" alt="Template" />'
+        : '';
+
+      const elsHtml = elements.map((el) => {
+        if (!el.visible) return '';
+        if (!isStudio && el.type === 'password' && batch.voucher_type === 'PIN_ONLY' && !el.forceShowForPin) {
+          return '';
+        }
+        const posStyle = 'left:' + Number(el.xPct).toFixed(2) + '%; top:' + Number(el.yPct).toFixed(2) + '%; width:' + Number(el.wPct).toFixed(2) + '%; height:' + Number(el.hPct).toFixed(2) + '%;';
+        let innerHtml = '';
+        if (el.type === 'qr') {
+          const qrVal = buildQrContent(card, template);
+          const svg = generateQrSvg(qrVal, el);
+          innerHtml = '<div class="tpl-qr-box" style="border-radius:4%;">' + svg + '</div>';
+        } else {
+          const textVal = getElementDisplayText(el, card, batch, template);
+          const justify = el.align === 'left' ? 'flex-start' : (el.align === 'right' ? 'flex-end' : 'center');
+          const bgCol = el.bgColor && el.bgColor !== 'transparent' ? el.bgColor : 'transparent';
+          innerHtml = '<div style="width:100%; height:100%; display:flex; align-items:center; justify-content:' + justify + '; text-align:' + escapeHtml(el.align || 'center') + '; direction:' + escapeHtml(el.direction || 'rtl') + '; font-family:' + escapeHtml(el.fontFamily || 'Cairo, Tahoma, sans-serif') + '; font-size:' + Number(el.fontSizeCqw || 5).toFixed(2) + 'cqw; font-weight:' + escapeHtml(el.fontWeight || '700') + '; color:' + escapeHtml(el.color || '#0f172a') + '; background:' + escapeHtml(bgCol) + '; letter-spacing:' + Number(el.letterSpacingEm || 0) + 'em; border-radius:4px; padding:0 2%; box-sizing:border-box;">' +
+            '<span style="overflow:hidden; text-overflow:ellipsis; max-width:100%;">' + escapeHtml(textVal) + '</span>' +
+            '</div>';
+        }
+
+        if (isStudio) {
+          const isSel = el.id === studioSelectedElId;
+          return '<div class="studio-el' + (isSel ? ' selected' : '') + '" data-el-id="' + escapeHtml(el.id) + '" style="' + posStyle + '">' +
+            innerHtml +
+            '<span class="resize-handle nw" data-handle="nw"></span>' +
+            '<span class="resize-handle ne" data-handle="ne"></span>' +
+            '<span class="resize-handle sw" data-handle="sw"></span>' +
+            '<span class="resize-handle se" data-handle="se"></span>' +
+            '</div>';
+        }
+        return '<div class="tpl-el" style="' + posStyle + '">' + innerHtml + '</div>';
+      }).join('');
+
+      const snapGuides = isStudio
+        ? '<div class="snap-guide-v" id="studio-snap-v"></div><div class="snap-guide-h" id="studio-snap-h"></div>'
+        : '';
+
+      return bgHtml + elsHtml + snapGuides;
+    }
+
+    function renderTemplatePicker() {
+      const container = document.getElementById('tpl-picker-list');
+      if (!container) return;
+      const tplActive = getActiveTemplate();
+      if (currentTemplates.length === 0) {
+        container.innerHTML = '<div style="padding:12px; color:#64748b; font-size:12px;">لا توجد قوالب محفوظة بعد — اضغط "+ قالب جديد / رفع صورة"</div>';
+      } else {
+        container.innerHTML = currentTemplates.map((t) => {
+          const isActive = Number(t.id) === Number(tplActive.id);
+          const canEdit = currentActorRole === 'SUPER_ADMIN' || (t.reseller_id !== null && Number(t.reseller_id) === Number(currentActorId));
+          const previewHtml = t.image_path
+            ? '<img src="' + escapeHtml(t.image_path) + '" alt="' + escapeHtml(t.name) + '" />'
+            : '<span>📄 قالب مرن بدون خلفية</span>';
+          return \`
+            <div class="tpl-thumb-card \${isActive ? 'active' : ''}" onclick="selectPrintTemplate(\${t.id})">
+              <div class="tpl-thumb-preview">\${previewHtml}</div>
+              <div style="font-weight:800; font-size:12.5px; color:#0f172a; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
+                \${isActive ? '✅ ' : ''}\${escapeHtml(t.name)}
+              </div>
+              <div style="display:flex; gap:4px; flex-wrap:wrap; font-size:10.5px;">
+                \${t.profile_display_name ? \`<span class="tag tag-indigo">🔗 \${escapeHtml(t.profile_display_name)}</span>\` : ''}
+                \${t.reseller_id ? '<span class="tag tag-amber">خاص بالموزع</span>' : '<span class="tag tag-emerald">عام</span>'}
+              </div>
+              <div class="tpl-thumb-actions" onclick="event.stopPropagation()">
+                \${canEdit ? \`<button type="button" class="btn btn-light btn-xs" onclick="openTemplateStudio(\${t.id})">✏️ تعديل</button>\` : ''}
+                <button type="button" class="btn btn-light btn-xs" onclick="cloneAndSwapTemplate(\${t.id})" title="نسخ القالب وتبديل صورة الخلفية">📋 نسخ وتبديل</button>
+                \${canEdit && currentTemplates.length > 1 ? \`<button type="button" class="btn btn-danger btn-xs" onclick="deleteTemplateById(\${t.id})">🗑️</button>\` : ''}
+              </div>
+            </div>
+          \`;
+        }).join('');
+      }
+      syncQuickTemplateBar(tplActive);
+    }
+
+    function syncQuickTemplateBar(tpl) {
+      const nameEl = document.getElementById('active-tpl-name');
+      const metricsEl = document.getElementById('active-tpl-metrics');
+      const orientEl = document.getElementById('quick-tpl-orientation');
+      const cutEl = document.getElementById('quick-tpl-cutmarks');
+      const urlEl = document.getElementById('brand-url');
+      const classicWrap = document.getElementById('classic-brand-fields');
+      if (!tpl) return;
+
+      const m = computeSheetMetrics(tpl);
+      if (nameEl) nameEl.textContent = tpl.name || '-';
+      if (metricsEl) metricsEl.textContent = m.cols + '×' + m.rows + ' (' + m.perPage + '/صفحة) • ' + m.cardWidthMm.toFixed(1) + '×' + m.cardHeightMm.toFixed(1) + 'mm';
+      if (orientEl) orientEl.value = m.orientation;
+      if (cutEl) cutEl.checked = Boolean(tpl.layout.page.showCutMarks);
+      if (urlEl && tpl.layout.qrConfig) {
+        urlEl.value = tpl.layout.qrConfig.customUrlTemplate || DEFAULT_QR_URL_TEMPLATE;
+      }
+      if (classicWrap) {
+        classicWrap.style.display = tpl.mode === 'CLASSIC_CARD' ? 'block' : 'none';
+      }
+    }
+
+    function selectPrintTemplate(id) {
+      activeTemplateId = Number(id);
+      renderTemplatePicker();
+      renderPrintPreview();
+    }
+
+    function onGenProfileChange() {
+      const profId = Number(document.getElementById('gen-profile').value);
+      if (!profId) return;
+      const matched = currentTemplates.find((t) => Number(t.default_profile_id) === profId);
+      if (matched && Number(matched.id) !== Number(activeTemplateId)) {
+        activeTemplateId = matched.id;
+        renderTemplatePicker();
+        renderPrintPreview();
+        showToast('success', 'تم اختيار القالب المرتبط بالباقة تلقائياً: ' + matched.name);
+      }
+    }
+
+    function onQuickTemplateOptionChange() {
+      const tpl = currentTemplates.find((t) => Number(t.id) === Number(activeTemplateId));
+      if (tpl) {
+        const norm = normalizeTemplateObject(tpl);
+        norm.layout.page.orientation = document.getElementById('quick-tpl-orientation').value;
+        norm.layout.page.showCutMarks = document.getElementById('quick-tpl-cutmarks').checked;
+        tpl.layout = norm.layout;
+      }
+      renderTemplatePicker();
+      renderPrintPreview();
+    }
+
+    function onQuickQrUrlInput() {
+      const tpl = currentTemplates.find((t) => Number(t.id) === Number(activeTemplateId));
+      const val = document.getElementById('brand-url').value.trim() || DEFAULT_QR_URL_TEMPLATE;
+      if (tpl) {
+        const norm = normalizeTemplateObject(tpl);
+        norm.layout.qrConfig.customUrlTemplate = val;
+        tpl.layout = norm.layout;
+      }
+      saveBrandSettings();
+      renderPrintPreview();
+    }
+
+    function onClassicPerPageChange() {
+      const val = Number(document.getElementById('brand-perpage').value) || 40;
+      const tpl = currentTemplates.find((t) => Number(t.id) === Number(activeTemplateId));
+      if (tpl && tpl.mode === 'CLASSIC_CARD') {
+        const norm = normalizeTemplateObject(tpl);
+        if (val === 24) { norm.layout.page.cols = 3; norm.layout.page.rows = 8; }
+        else if (val === 30) { norm.layout.page.cols = 3; norm.layout.page.rows = 10; }
+        else { norm.layout.page.cols = 4; norm.layout.page.rows = 10; }
+        tpl.layout = norm.layout;
+      }
+      renderTemplatePicker();
+      renderPrintPreview();
+    }
+
     async function loadBatchForPrint(batchId) {
       try {
         currentPrintableBatch = await api('/api/vouchers/batches/' + batchId + '/print');
+        const b = currentPrintableBatch.batch || {};
+        if (b.template_id && currentTemplates.some((t) => Number(t.id) === Number(b.template_id))) {
+          activeTemplateId = Number(b.template_id);
+        } else if (b.profile_id) {
+          const matched = currentTemplates.find((t) => Number(t.default_profile_id) === Number(b.profile_id));
+          if (matched) activeTemplateId = Number(matched.id);
+        }
         switchTab('vouchers');
+        renderTemplatePicker();
         renderPrintPreview();
       } catch (e) {
         showToast('error', e.message);
@@ -4235,59 +5600,83 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         container.innerHTML = '';
         return;
       }
-      const brandName = document.getElementById('brand-name').value;
-      const brandUrl = document.getElementById('brand-url').value.trim();
-      const brandPhone = document.getElementById('brand-phone').value;
-      const perPage = Number(document.getElementById('brand-perpage').value) || 40;
-      const showQr = document.getElementById('brand-qr').checked;
-
-      const cards = currentPrintableBatch.cards;
-      const batch = currentPrintableBatch.batch;
-      const pages = [];
-      for (let i = 0; i < cards.length; i += perPage) {
-        pages.push(cards.slice(i, i + perPage));
+      const rawTpl = getActiveTemplate();
+      const tpl = normalizeTemplateObject(rawTpl);
+      if (tpl.mode === 'CLASSIC_CARD') {
+        const showQrChk = document.getElementById('brand-qr');
+        if (showQrChk) {
+          const qrEl = tpl.layout.elements.find((e) => e.type === 'qr');
+          if (qrEl) qrEl.visible = showQrChk.checked;
+        }
       }
+      const metrics = computeSheetMetrics(tpl);
+      const cards = currentPrintableBatch.cards || [];
+      const batch = currentPrintableBatch.batch || {};
+      const pages = [];
+      for (let i = 0; i < cards.length; i += metrics.perPage) {
+        pages.push(cards.slice(i, i + metrics.perPage));
+      }
+
+      const cardCfg = tpl.layout.card || {};
+      const borderCss = cardCfg.borderStyle === 'none'
+        ? 'none'
+        : ('1px ' + (cardCfg.borderStyle || 'dashed') + ' ' + (cardCfg.borderColor || '#cbd5e1'));
+      const cutMarksHtml = tpl.layout.page.showCutMarks
+        ? '<span class="crop-mark cm-tl"></span><span class="crop-mark cm-tr"></span><span class="crop-mark cm-bl"></span><span class="crop-mark cm-br"></span>'
+        : '';
 
       container.innerHTML = \`
         <div class="no-print print-preview-bar">
-          <strong>🖨️ معاينة طباعة الدفعة: \${batch.batch_code} (\${cards.length} كرت - \${batch.profile_display_name})</strong>
-          <button class="btn btn-emerald" onclick="window.print()">اطبع الورقة الآن (A4)</button>
+          <strong>🖨️ معاينة الدفعة: \${escapeHtml(batch.batch_code)} (\${cards.length} كرت — \${escapeHtml(tpl.name)} — \${metrics.cols}×\${metrics.rows} \${metrics.orientation === 'landscape' ? 'عرضي' : 'طولي'})</strong>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-light btn-xs" onclick="printCurrentBatch(true)">🧪 معايرة كرت واحد</button>
+            <button type="button" class="btn btn-emerald" onclick="printCurrentBatch(false)">🖨️ اطبع الورقة الآن (A4)</button>
+          </div>
         </div>
       \` + pages.map((pageCards) => \`
-        <div class="a4-sheet">
-          <div class="\${perPage === 40 ? 'voucher-grid-40' : 'voucher-grid-30'}">
-            \${pageCards.map((c) => {
-              const sep = brandUrl.includes('?') ? '&' : '?';
-              const qrData = encodeURIComponent(brandUrl + sep + 'username=' + encodeURIComponent(c.username) + '&password=' + encodeURIComponent(c.cleartextPassword));
-              return \`
-                <div class="v-card">
-                  <div class="v-head">
-                    <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:68%;">\${brandName}</span>
-                    <span class="v-price">\${batch.price} ر.س</span>
-                  </div>
-                  <div class="v-body">
-                    <div style="flex:1;">
-                      <div style="font-size:8.5px; color:#64748b;">\${batch.profile_display_name}\${batch.speed_limit ? \` (\${batch.speed_limit})\` : ''}</div>
-                      \${batch.voucher_type === 'PIN_ONLY'
-                        ? \`<div class="v-pin">\${c.username}</div>\`
-                        : \`<div class="mono" style="font-size:9.5px; margin-top:2px;">
-                             <div>المستخدم: <b>\${c.username}</b></div>
-                             <div>المرور: <b>\${c.cleartextPassword}</b></div>
-                           </div>\`
-                      }
-                    </div>
-                    \${showQr ? \`<img src="https://api.qrserver.com/v1/create-qr-code/?size=60x60&margin=0&data=\${qrData}" style="width:38px; height:38px; border:1px solid #e2e8f0; border-radius:4px; padding:1px;" alt="QR" />\` : ''}
-                  </div>
-                  <div class="v-foot">
-                    <span class="mono">\${c.serialNumber}</span>
-                    <span>دعم: \${brandPhone}</span>
-                  </div>
+        <div class="a4-sheet" style="width:\${metrics.pageW}mm; min-height:\${metrics.pageH}mm; padding:\${metrics.marginTop}mm \${metrics.marginRight}mm \${metrics.marginBottom}mm \${metrics.marginLeft}mm;">
+          <div class="a4-grid" style="grid-template-columns:repeat(\${metrics.cols}, \${metrics.cellW.toFixed(2)}mm); column-gap:\${metrics.gapX}mm; row-gap:\${metrics.gapY}mm;">
+            \${pageCards.map((c) => \`
+              <div class="tpl-card-cell" style="width:\${metrics.cellW.toFixed(2)}mm; height:\${metrics.cellH.toFixed(2)}mm;">
+                \${cutMarksHtml}
+                <div class="tpl-card" style="width:\${metrics.cardWidthMm.toFixed(2)}mm; height:\${metrics.cardHeightMm.toFixed(2)}mm; border:\${borderCss}; border-radius:\${Number(cardCfg.borderRadiusMm || 0)}mm; background:\${escapeHtml(cardCfg.backgroundColor || '#ffffff')};">
+                  \${renderSingleCardInnerHtml(c, batch, tpl, false)}
                 </div>
-              \`;
-            }).join('')}
+              </div>
+            \`).join('')}
           </div>
         </div>
       \`).join('');
+    }
+
+    async function printCurrentBatch(calibrationOnly) {
+      if (!currentPrintableBatch || !currentPrintableBatch.cards || currentPrintableBatch.cards.length === 0) {
+        showToast('error', 'لا توجد دفعة محمّلة للطباعة بعد');
+        return;
+      }
+      const tpl = getActiveTemplate();
+      const metrics = computeSheetMetrics(tpl);
+      const dynStyle = document.getElementById('dynamic-print-page-style');
+      if (dynStyle) {
+        dynStyle.textContent = '@media print { @page { size: A4 ' + metrics.orientation + '; margin: 0; } }';
+      }
+      const container = document.getElementById('print-preview-container');
+      const imgs = container ? Array.from(container.querySelectorAll('img')) : [];
+      await Promise.all(imgs.map((img) => {
+        if (img.complete && typeof img.decode === 'function') return img.decode().catch(() => {});
+        return new Promise((resolve) => {
+          img.onload = () => resolve();
+          img.onerror = () => resolve();
+        });
+      }));
+      if (calibrationOnly) document.body.classList.add('calibration-print-mode');
+      else document.body.classList.remove('calibration-print-mode');
+      const cleanup = () => {
+        document.body.classList.remove('calibration-print-mode');
+        window.removeEventListener('afterprint', cleanup);
+      };
+      window.addEventListener('afterprint', cleanup);
+      window.print();
     }
 
     async function handleGenerateBatch(e) {
@@ -4299,12 +5688,587 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           voucherType: document.getElementById('gen-type').value,
           prefix: document.getElementById('gen-prefix').value,
           codeLength: Number(document.getElementById('gen-len').value),
-          charsetType: document.getElementById('gen-charset').value
+          charsetType: document.getElementById('gen-charset').value,
+          templateId: activeTemplateId || null
         };
         const res = await api('/api/vouchers/batches', { method: 'POST', body: JSON.stringify(payload) });
         showToast('success', 'تم توليد ' + res.quantity + ' كرت بنجاح في دفعة ' + res.batchCode + ' وإضافتها إلى radcheck!');
         await refreshAll();
         await loadBatchForPrint(res.batchId);
+      } catch (err) {
+        showToast('error', err.message);
+      }
+    }
+
+    // --- Visual Template Studio Functions ---
+    function openTemplateStudio(templateId, isCloneMode) {
+      studioPendingImageDataUrl = null;
+      studioMiniSheet = false;
+      studioZoom = 100;
+      studioIsClonePrompt = Boolean(isCloneMode);
+      const zoomRange = document.getElementById('studio-zoom-range');
+      if (zoomRange) zoomRange.value = '100';
+      const zoomLbl = document.getElementById('studio-zoom-label');
+      if (zoomLbl) zoomLbl.textContent = '100%';
+
+      if (templateId) {
+        const src = currentTemplates.find((t) => Number(t.id) === Number(templateId));
+        studioDraft = normalizeTemplateObject(JSON.parse(JSON.stringify(src || {})));
+      } else {
+        studioDraft = normalizeTemplateObject({
+          id: null,
+          name: 'قالب صبر ماكس جديد',
+          mode: 'IMAGE_OVERLAY',
+          image_path: null,
+          image_width: 1000,
+          image_height: 425,
+          layout: createClientDefaultLayout('IMAGE_OVERLAY'),
+          default_profile_id: Number(document.getElementById('gen-profile')?.value) || null,
+          is_default: false,
+        });
+      }
+
+      const firstVis = studioDraft.layout.elements.find((e) => e.visible) || studioDraft.layout.elements[0];
+      studioSelectedElId = firstVis ? firstVis.id : 'el_pin';
+
+      document.getElementById('studio-modal-title').textContent = studioDraft.id
+        ? ('🎨 تعديل القالب: ' + studioDraft.name)
+        : '🎨 إنشاء قالب كرت مخصص جديد';
+      document.getElementById('studio-clone-hint').style.display = studioIsClonePrompt ? 'inline-flex' : 'none';
+
+      populateStudioInspector();
+      switchStudioTab('general');
+      renderStudioCanvas();
+      document.getElementById('template-studio-modal').classList.add('open');
+    }
+
+    function closeTemplateStudio() {
+      document.getElementById('template-studio-modal').classList.remove('open');
+      studioDraft = null;
+      studioPendingImageDataUrl = null;
+    }
+
+    async function cloneAndSwapTemplate(id) {
+      try {
+        const cloned = await api('/api/templates/' + id + '/duplicate', {
+          method: 'POST',
+          body: JSON.stringify({})
+        });
+        showToast('success', 'تم استنساخ القالب! قم برفع صورة الفئة الجديدة وربط الباقة.');
+        await refreshAll();
+        activeTemplateId = cloned.id;
+        openTemplateStudio(cloned.id, true);
+      } catch (err) {
+        showToast('error', err.message);
+      }
+    }
+
+    async function deleteTemplateById(id) {
+      if (!confirm('هل تريد حذف هذا القالب نهائياً؟')) return;
+      try {
+        await api('/api/templates/' + id, { method: 'DELETE' });
+        if (Number(activeTemplateId) === Number(id)) activeTemplateId = null;
+        showToast('success', 'تم حذف القالب بنجاح');
+        await refreshAll();
+        renderPrintPreview();
+      } catch (err) {
+        showToast('error', err.message);
+      }
+    }
+
+    function switchStudioTab(tabKey) {
+      studioActiveTab = tabKey;
+      ['general', 'elements', 'page'].forEach((k) => {
+        const btn = document.getElementById('st-tab-btn-' + k);
+        const pane = document.getElementById('st-tab-' + k);
+        if (btn) btn.classList.toggle('active', k === tabKey);
+        if (pane) pane.style.display = k === tabKey ? 'block' : 'none';
+      });
+    }
+
+    function populateStudioInspector() {
+      if (!studioDraft) return;
+      document.getElementById('st-name').value = studioDraft.name || '';
+      document.getElementById('st-mode').value = studioDraft.mode || 'IMAGE_OVERLAY';
+      const profSel = document.getElementById('st-default-profile');
+      profSel.innerHTML = '<option value="">-- بدون ربط تلقائي --</option>' + (currentProfiles || []).map((p) =>
+        '<option value="' + p.id + '" ' + (Number(studioDraft.default_profile_id) === Number(p.id) ? 'selected' : '') + '>' + escapeHtml(p.display_name) + ' (' + p.price + ' ر.س)</option>'
+      ).join('');
+      const defWrap = document.getElementById('st-is-default-wrap');
+      if (defWrap) defWrap.style.display = currentActorRole === 'SUPER_ADMIN' ? 'flex' : 'none';
+      document.getElementById('st-is-default').checked = Boolean(studioDraft.is_default);
+      document.getElementById('st-network-name').value = studioDraft.layout.card.networkName || '';
+      document.getElementById('st-support-phone').value = studioDraft.layout.card.supportPhone || '';
+
+      const page = studioDraft.layout.page;
+      document.getElementById('st-orientation').value = page.orientation || 'portrait';
+      document.getElementById('st-fit-mode').value = page.fitMode || 'ASPECT_LOCKED';
+      document.getElementById('st-cols').value = page.cols || 3;
+      document.getElementById('st-rows').value = page.rows || 9;
+      document.getElementById('st-margin-y').value = page.marginTopMm != null ? page.marginTopMm : 6;
+      document.getElementById('st-margin-x').value = page.marginLeftMm != null ? page.marginLeftMm : 6;
+      document.getElementById('st-gap-x').value = page.gapXMm != null ? page.gapXMm : 2;
+      document.getElementById('st-gap-y').value = page.gapYMm != null ? page.gapYMm : 2;
+      document.getElementById('st-border-style').value = studioDraft.layout.card.borderStyle || 'none';
+      document.getElementById('st-cut-marks').checked = Boolean(page.showCutMarks);
+
+      renderStudioElementsList();
+      renderStudioSelectedProps();
+      updateStudioMetricsUI();
+    }
+
+    function onStudioModeChange(mode) {
+      if (!studioDraft) return;
+      studioDraft.mode = mode === 'CLASSIC_CARD' ? 'CLASSIC_CARD' : 'IMAGE_OVERLAY';
+      if (studioDraft.mode === 'CLASSIC_CARD' && studioDraft.layout.card.borderStyle === 'none') {
+        studioDraft.layout.card.borderStyle = 'dashed';
+        document.getElementById('st-border-style').value = 'dashed';
+      }
+      renderStudioCanvas();
+      updateStudioMetricsUI();
+    }
+
+    function handleStudioImageSelected(ev) {
+      const file = ev.target.files && ev.target.files[0];
+      ev.target.value = '';
+      if (!file || !studioDraft) return;
+      if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+        showToast('error', 'يُسمح برفع صور PNG أو JPG أو WebP فقط');
+        return;
+      }
+      if (file.size > 5 * 1024 * 1024) {
+        showToast('error', 'حجم الصورة يتجاوز 5 ميجابايت');
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = String(reader.result || '');
+        const probe = new Image();
+        probe.onload = () => {
+          studioPendingImageDataUrl = dataUrl;
+          studioDraft._previewImageSrc = dataUrl;
+          studioDraft.mode = 'IMAGE_OVERLAY';
+          studioDraft.image_width = probe.naturalWidth || 1000;
+          studioDraft.image_height = probe.naturalHeight || 425;
+          studioDraft.layout.page.fitMode = 'ASPECT_LOCKED';
+          studioDraft.layout.card.borderStyle = 'none';
+          document.getElementById('st-mode').value = 'IMAGE_OVERLAY';
+          document.getElementById('st-fit-mode').value = 'ASPECT_LOCKED';
+          document.getElementById('st-border-style').value = 'none';
+          renderStudioCanvas();
+          updateStudioMetricsUI();
+          showToast('success', 'تم تحميل الصورة (' + probe.naturalWidth + '×' + probe.naturalHeight + 'px)');
+        };
+        probe.src = dataUrl;
+      };
+      reader.readAsDataURL(file);
+    }
+
+    function clearStudioImage() {
+      if (!studioDraft) return;
+      studioPendingImageDataUrl = null;
+      studioDraft._previewImageSrc = null;
+      studioDraft.image_path = null;
+      studioDraft.image_width = null;
+      studioDraft.image_height = null;
+      renderStudioCanvas();
+      updateStudioMetricsUI();
+    }
+
+    function onStudioZoomChange(val) {
+      studioZoom = Number(val) || 100;
+      document.getElementById('studio-zoom-label').textContent = studioZoom + '%';
+      renderStudioCanvas();
+    }
+
+    function toggleStudioMiniSheet() {
+      studioMiniSheet = !studioMiniSheet;
+      const btn = document.getElementById('studio-grid-toggle-btn');
+      if (btn) btn.textContent = studioMiniSheet ? '✏️ العودة لتعديل الكرت' : '📄 معاينة الورقة A4';
+      renderStudioCanvas();
+    }
+
+    function applyStudioGridPreset(cols, rows, orientation) {
+      if (!studioDraft) return;
+      studioDraft.layout.page.cols = cols;
+      studioDraft.layout.page.rows = rows;
+      studioDraft.layout.page.orientation = orientation;
+      document.getElementById('st-cols').value = cols;
+      document.getElementById('st-rows').value = rows;
+      document.getElementById('st-orientation').value = orientation;
+      renderStudioCanvas();
+      updateStudioMetricsUI();
+    }
+
+    function updateStudioMetricsUI() {
+      if (!studioDraft) return;
+      const m = computeSheetMetrics(studioDraft);
+      const txt = 'مقاس الكرت الفعلي: ' + m.cardWidthMm.toFixed(1) + ' × ' + m.cardHeightMm.toFixed(1) + ' mm (' + m.perPage + ' كرت/صفحة A4 ' + (m.orientation === 'landscape' ? 'عرضي' : 'طولي') + ')';
+      const readout = document.getElementById('studio-card-mm-readout');
+      if (readout) readout.textContent = m.cardWidthMm.toFixed(1) + '×' + m.cardHeightMm.toFixed(1) + 'mm • ' + m.perPage + '/صفحة';
+      const summary = document.getElementById('st-page-summary');
+      if (summary) summary.textContent = txt;
+    }
+
+    function getSampleVoucherData() {
+      const selProfId = Number(studioDraft && studioDraft.default_profile_id) || Number(document.getElementById('gen-profile')?.value);
+      const prof = (currentProfiles || []).find((p) => Number(p.id) === selProfId) || (currentProfiles || [])[0] || {};
+      return {
+        card: { username: '77482910', cleartextPassword: '77482910', serialNumber: 'B-SABR-0001' },
+        batch: {
+          profile_display_name: prof.display_name || 'باقة صبر ماكس',
+          price: prof.price != null ? prof.price : 300,
+          data_limit_mb: prof.data_limit_mb != null ? prof.data_limit_mb : 900,
+          validity_days: prof.validity_days != null ? prof.validity_days : 3,
+          speed_limit: prof.speed_limit || '4M/4M',
+          voucher_type: 'PIN_ONLY'
+        }
+      };
+    }
+
+    function renderStudioCanvas() {
+      if (!studioDraft) return;
+      const container = document.getElementById('studio-stage-container');
+      if (!container) return;
+      const metrics = computeSheetMetrics(studioDraft);
+      const sample = getSampleVoucherData();
+
+      if (studioMiniSheet) {
+        const previewPxW = metrics.orientation === 'landscape' ? 560 : 420;
+        const scale = previewPxW / metrics.pageW;
+        const previewPxH = Math.round(metrics.pageH * scale);
+        const cellsHtml = Array.from({ length: Math.min(metrics.perPage, 40) }).map(() => {
+          const wPx = (metrics.cardWidthMm * scale).toFixed(1);
+          const hPx = (metrics.cardHeightMm * scale).toFixed(1);
+          return '<div style="display:flex; align-items:center; justify-content:center; width:' + (metrics.cellW * scale).toFixed(1) + 'px; height:' + (metrics.cellH * scale).toFixed(1) + 'px;">' +
+            '<div class="tpl-card" style="width:' + wPx + 'px; height:' + hPx + 'px; border:1px dashed #cbd5e1;">' +
+            renderSingleCardInnerHtml(sample.card, sample.batch, studioDraft, false) +
+            '</div></div>';
+        }).join('');
+        container.innerHTML = '<div class="mini-sheet-box" style="width:' + previewPxW + 'px; min-height:' + previewPxH + 'px; grid-template-columns:repeat(' + metrics.cols + ', 1fr); gap:' + (metrics.gapY * scale).toFixed(1) + 'px ' + (metrics.gapX * scale).toFixed(1) + 'px;">' + cellsHtml + '</div>';
+        return;
+      }
+
+      const baseWidthPx = 540 * (studioZoom / 100);
+      const aspect = metrics.cardWidthMm / Math.max(5, metrics.cardHeightMm);
+      const stageW = Math.round(baseWidthPx);
+      const stageH = Math.round(stageW / aspect);
+      const cardCfg = studioDraft.layout.card || {};
+
+      container.innerHTML = '<div class="studio-stage-box">' +
+        '<div id="studio-card-stage" class="tpl-card" style="width:' + stageW + 'px; height:' + stageH + 'px; background:' + escapeHtml(cardCfg.backgroundColor || '#ffffff') + '; border:1px solid #94a3b8;">' +
+        renderSingleCardInnerHtml(sample.card, sample.batch, studioDraft, true) +
+        '</div></div>';
+      attachStudioPointerHandlers();
+    }
+
+    function attachStudioPointerHandlers() {
+      const stage = document.getElementById('studio-card-stage');
+      if (!stage || !studioDraft) return;
+      stage.querySelectorAll('.studio-el').forEach((node) => {
+        node.addEventListener('pointerdown', (ev) => {
+          ev.stopPropagation();
+          const elId = node.getAttribute('data-el-id');
+          studioSelectedElId = elId;
+          const handle = ev.target.getAttribute('data-handle');
+          const elObj = studioDraft.layout.elements.find((e) => e.id === elId);
+          if (!elObj) return;
+
+          // Update selection classes immediately without losing pointer capture
+          stage.querySelectorAll('.studio-el').forEach((n) => n.classList.toggle('selected', n.getAttribute('data-el-id') === elId));
+          renderStudioElementsList();
+          renderStudioSelectedProps();
+
+          const rect = stage.getBoundingClientRect();
+          const startX = ev.clientX;
+          const startY = ev.clientY;
+          const orig = { x: Number(elObj.xPct), y: Number(elObj.yPct), w: Number(elObj.wPct), h: Number(elObj.hPct) };
+          const snapV = document.getElementById('studio-snap-v');
+          const snapH = document.getElementById('studio-snap-h');
+
+          const onMove = (mv) => {
+            const dxPct = ((mv.clientX - startX) / rect.width) * 100;
+            const dyPct = ((mv.clientY - startY) / rect.height) * 100;
+            if (!handle) {
+              let nx = clampNum(orig.x + dxPct, 0, Math.max(0, 100 - orig.w));
+              let ny = clampNum(orig.y + dyPct, 0, Math.max(0, 100 - orig.h));
+              const centerX = nx + orig.w / 2;
+              const centerY = ny + orig.h / 2;
+              if (Math.abs(centerX - 50) < 0.8) {
+                nx = clampNum(50 - orig.w / 2, 0, 100 - orig.w);
+                if (snapV) snapV.style.display = 'block';
+              } else if (snapV) snapV.style.display = 'none';
+              if (Math.abs(centerY - 50) < 0.8) {
+                ny = clampNum(50 - orig.h / 2, 0, 100 - orig.h);
+                if (snapH) snapH.style.display = 'block';
+              } else if (snapH) snapH.style.display = 'none';
+              elObj.xPct = nx;
+              elObj.yPct = ny;
+            } else {
+              let nx = orig.x, ny = orig.y, nw = orig.w, nh = orig.h;
+              if (handle.includes('e')) nw = clampNum(orig.w + dxPct, 4, 100 - orig.x);
+              if (handle.includes('s')) nh = clampNum(orig.h + dyPct, 4, 100 - orig.y);
+              if (handle.includes('w')) {
+                const maxShift = orig.w - 4;
+                const shift = clampNum(dxPct, -orig.x, maxShift);
+                nx = clampNum(orig.x + shift, 0, 96);
+                nw = clampNum(orig.w - shift, 4, 100 - nx);
+              }
+              if (handle.includes('n')) {
+                const maxShift = orig.h - 4;
+                const shift = clampNum(dyPct, -orig.y, maxShift);
+                ny = clampNum(orig.y + shift, 0, 96);
+                nh = clampNum(orig.h - shift, 4, 100 - ny);
+              }
+              elObj.xPct = nx; elObj.yPct = ny; elObj.wPct = nw; elObj.hPct = nh;
+            }
+            node.style.left = elObj.xPct.toFixed(2) + '%';
+            node.style.top = elObj.yPct.toFixed(2) + '%';
+            node.style.width = elObj.wPct.toFixed(2) + '%';
+            node.style.height = elObj.hPct.toFixed(2) + '%';
+            syncSelectedElementNumericInputs();
+          };
+
+          const onUp = () => {
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', onUp);
+            if (snapV) snapV.style.display = 'none';
+            if (snapH) snapH.style.display = 'none';
+            renderStudioCanvas();
+          };
+          window.addEventListener('pointermove', onMove);
+          window.addEventListener('pointerup', onUp);
+        });
+      });
+    }
+
+    const ELEMENT_LABELS = {
+      qr: 'رمز الـ QR التلقائي',
+      username: 'رقم الكرت / اسم المستخدم',
+      password: 'كلمة المرور (عند الانفصال)',
+      serial: 'الرقم التسلسلي (Serial)',
+      profile_name: 'اسم الباقة',
+      price: 'السعر',
+      data_limit: 'حجم البيانات (ميجا/جيجا)',
+      validity: 'الصلاحية (أيام)',
+      speed_limit: 'السرعة',
+      custom_text: 'نص مخصص / اسم الشبكة'
+    };
+
+    function renderStudioElementsList() {
+      const box = document.getElementById('studio-elements-list');
+      if (!box || !studioDraft) return;
+      box.innerHTML = studioDraft.layout.elements.map((el) => {
+        const isSel = el.id === studioSelectedElId;
+        const safeId = escapeHtml(el.id);
+        return '<div class="el-list-row ' + (isSel ? 'active' : '') + '" data-el-id="' + safeId + '" onclick="selectStudioElement(this.getAttribute(\\'data-el-id\\'))">' +
+          '<label style="display:flex; align-items:center; gap:6px; margin:0; cursor:pointer;" onclick="event.stopPropagation()">' +
+          '<input type="checkbox" ' + (el.visible ? 'checked' : '') + ' data-el-id="' + safeId + '" onchange="toggleStudioElementVisibility(this.getAttribute(\\'data-el-id\\'), this.checked)" />' +
+          '<span>' + escapeHtml(ELEMENT_LABELS[el.type] || el.type) + '</span>' +
+          '</label>' +
+          '<span class="mono" style="font-size:10.5px; color:#64748b;">' + Math.round(el.xPct) + '%,' + Math.round(el.yPct) + '%</span>' +
+          '</div>';
+      }).join('');
+    }
+
+    function selectStudioElement(elId) {
+      studioSelectedElId = elId;
+      renderStudioElementsList();
+      renderStudioSelectedProps();
+      renderStudioCanvas();
+    }
+
+    function toggleStudioElementVisibility(elId, checked) {
+      if (!studioDraft) return;
+      const el = studioDraft.layout.elements.find((e) => e.id === elId);
+      if (!el) return;
+      el.visible = checked;
+      if (checked) studioSelectedElId = elId;
+      renderStudioElementsList();
+      renderStudioSelectedProps();
+      renderStudioCanvas();
+    }
+
+    function syncSelectedElementNumericInputs() {
+      if (!studioDraft) return;
+      const el = studioDraft.layout.elements.find((e) => e.id === studioSelectedElId);
+      if (!el) return;
+      const fx = document.getElementById('sp-x'); if (fx) fx.value = Number(el.xPct).toFixed(1);
+      const fy = document.getElementById('sp-y'); if (fy) fy.value = Number(el.yPct).toFixed(1);
+      const fw = document.getElementById('sp-w'); if (fw) fw.value = Number(el.wPct).toFixed(1);
+      const fh = document.getElementById('sp-h'); if (fh) fh.value = Number(el.hPct).toFixed(1);
+    }
+
+    function updateSelectedElProp(key, val) {
+      if (!studioDraft) return;
+      const el = studioDraft.layout.elements.find((e) => e.id === studioSelectedElId);
+      if (!el) return;
+      el[key] = val;
+      renderStudioCanvas();
+    }
+
+    function renderStudioSelectedProps() {
+      const box = document.getElementById('studio-selected-props');
+      if (!box || !studioDraft) return;
+      const el = studioDraft.layout.elements.find((e) => e.id === studioSelectedElId);
+      if (!el) { box.innerHTML = ''; return; }
+
+      const coordsHtml = \`
+        <div style="font-weight:800; font-size:12.5px; color:#312e81; margin-bottom:8px;">
+          خصائص: \${escapeHtml(ELEMENT_LABELS[el.type] || el.type)}
+        </div>
+        <div class="form-grid" style="gap:6px; grid-template-columns:repeat(4, 1fr); margin-bottom:8px;">
+          <div class="field" style="margin:0;"><label>X %</label><input type="number" id="sp-x" step="0.2" value="\${Number(el.xPct).toFixed(1)}" oninput="updateSelectedElProp('xPct', clampNum(this.value,0,98))" /></div>
+          <div class="field" style="margin:0;"><label>Y %</label><input type="number" id="sp-y" step="0.2" value="\${Number(el.yPct).toFixed(1)}" oninput="updateSelectedElProp('yPct', clampNum(this.value,0,98))" /></div>
+          <div class="field" style="margin:0;"><label>W %</label><input type="number" id="sp-w" step="0.2" value="\${Number(el.wPct).toFixed(1)}" oninput="updateSelectedElProp('wPct', clampNum(this.value,4,100))" /></div>
+          <div class="field" style="margin:0;"><label>H %</label><input type="number" id="sp-h" step="0.2" value="\${Number(el.hPct).toFixed(1)}" oninput="updateSelectedElProp('hPct', clampNum(this.value,4,100))" /></div>
+        </div>
+      \`;
+
+      if (el.type === 'qr') {
+        const qrCfg = studioDraft.layout.qrConfig;
+        box.innerHTML = coordsHtml + \`
+          <div class="field"><label>محتوى رمز الـ QR</label>
+            <select onchange="studioDraft.layout.qrConfig.contentMode=this.value; renderStudioSelectedProps(); renderStudioCanvas();">
+              <option value="AUTO_LOGIN_URL" \${qrCfg.contentMode === 'AUTO_LOGIN_URL' ? 'selected' : ''}>رابط دخول تلقائي (Hotspot URL)</option>
+              <option value="WIFI" \${qrCfg.contentMode === 'WIFI' ? 'selected' : ''}>ربط Wi-Fi مباشر</option>
+              <option value="RAW_PIN" \${qrCfg.contentMode === 'RAW_PIN' ? 'selected' : ''}>رقم الكرت فقط (Raw PIN)</option>
+            </select>
+          </div>
+          \${qrCfg.contentMode === 'AUTO_LOGIN_URL' ? \`
+            <div class="field"><label>قالب الرابط</label>
+              <input type="text" dir="ltr" value="\${escapeHtml(qrCfg.customUrlTemplate || DEFAULT_QR_URL_TEMPLATE)}" oninput="studioDraft.layout.qrConfig.customUrlTemplate=this.value; renderStudioCanvas();" />
+            </div>
+          \` : ''}
+          \${qrCfg.contentMode === 'WIFI' ? \`
+            <div class="form-grid" style="gap:6px;">
+              <div class="field"><label>اسم شبكة الواي فاي (SSID)</label><input type="text" value="\${escapeHtml(qrCfg.wifiSsid || '')}" oninput="studioDraft.layout.qrConfig.wifiSsid=this.value; renderStudioCanvas();" /></div>
+              <div class="field"><label>التشفير</label>
+                <select onchange="studioDraft.layout.qrConfig.wifiEncryption=this.value; renderStudioCanvas();">
+                  <option value="nopass" \${qrCfg.wifiEncryption === 'nopass' ? 'selected' : ''}>شبكة مفتوحة (nopass)</option>
+                  <option value="WPA" \${qrCfg.wifiEncryption === 'WPA' ? 'selected' : ''}>WPA/WPA2</option>
+                </select>
+              </div>
+            </div>
+          \` : ''}
+          <div class="form-grid" style="gap:6px;">
+            <div class="field"><label>لون النقاط</label><input type="color" value="\${escapeHtml(el.fgColor || '#0f172a')}" oninput="updateSelectedElProp('fgColor', this.value)" /></div>
+            <div class="field"><label>لون الخلفية</label><input type="color" value="\${escapeHtml(el.bgColor && el.bgColor !== 'transparent' ? el.bgColor : '#ffffff')}" oninput="updateSelectedElProp('bgColor', this.value)" /></div>
+            <div class="field"><label>الإطار الأبيض</label><input type="number" min="0" max="4" value="\${Number(el.qrMargin != null ? el.qrMargin : 1)}" oninput="updateSelectedElProp('qrMargin', Number(this.value))" /></div>
+            <div class="field"><label>تصحيح الخطأ</label>
+              <select onchange="updateSelectedElProp('ecc', this.value)">
+                <option value="L" \${el.ecc === 'L' ? 'selected' : ''}>L (منخفض)</option>
+                <option value="M" \${el.ecc === 'M' ? 'selected' : ''}>M (متوازن)</option>
+                <option value="Q" \${el.ecc === 'Q' ? 'selected' : ''}>Q (عالي)</option>
+                <option value="H" \${el.ecc === 'H' ? 'selected' : ''}>H (أقصى)</option>
+              </select>
+            </div>
+          </div>
+        \`;
+        return;
+      }
+
+      box.innerHTML = coordsHtml + \`
+        <div class="form-grid" style="gap:6px;">
+          <div class="field"><label>حجم الخط (cqw نسبة للكرت)</label>
+            <input type="number" step="0.2" min="1.5" max="20" value="\${Number(el.fontSizeCqw || 5).toFixed(1)}" oninput="updateSelectedElProp('fontSizeCqw', Number(this.value)||5)" />
+          </div>
+          <div class="field"><label>السماكة</label>
+            <select onchange="updateSelectedElProp('fontWeight', this.value)">
+              <option value="500" \${el.fontWeight === '500' ? 'selected' : ''}>عادي (500)</option>
+              <option value="700" \${el.fontWeight === '700' ? 'selected' : ''}>عريض (700)</option>
+              <option value="800" \${el.fontWeight === '800' ? 'selected' : ''}>سميك (800)</option>
+              <option value="900" \${el.fontWeight === '900' ? 'selected' : ''}>أسمك (900)</option>
+            </select>
+          </div>
+          <div class="field"><label>لون الخط</label><input type="color" value="\${escapeHtml(el.color || '#0b2545')}" oninput="updateSelectedElProp('color', this.value)" /></div>
+          <div class="field"><label>المحاذاة</label>
+            <select onchange="updateSelectedElProp('align', this.value)">
+              <option value="center" \${el.align === 'center' ? 'selected' : ''}>وسط</option>
+              <option value="right" \${el.align === 'right' ? 'selected' : ''}>يمين</option>
+              <option value="left" \${el.align === 'left' ? 'selected' : ''}>يسار</option>
+            </select>
+          </div>
+          <div class="field"><label>تباعد الأحرف (em)</label>
+            <input type="number" step="0.01" min="0" max="0.5" value="\${Number(el.letterSpacingEm || 0)}" oninput="updateSelectedElProp('letterSpacingEm', Number(this.value)||0)" />
+          </div>
+          <div class="field"><label>الخط</label>
+            <select onchange="updateSelectedElProp('fontFamily', this.value)">
+              <option value="Cairo, Tahoma, monospace" \${String(el.fontFamily).includes('Cairo') ? 'selected' : ''}>Cairo / Tahoma</option>
+              <option value="Consolas, monospace" \${String(el.fontFamily).includes('Consolas') ? 'selected' : ''}>Consolas (أرقام واضحة)</option>
+              <option value="monospace" \${el.fontFamily === 'monospace' ? 'selected' : ''}>Monospace</option>
+            </select>
+          </div>
+        </div>
+        \${el.type === 'username' ? \`
+          <div class="field"><label>تنسيق تجميع الرقم في الطباعة فقط</label>
+            <select onchange="studioDraft.layout.card.codeGrouping=this.value; renderStudioCanvas();">
+              <option value="NONE" \${studioDraft.layout.card.codeGrouping === 'NONE' ? 'selected' : ''}>متصل كما هو (77482910)</option>
+              <option value="SPACE_4" \${studioDraft.layout.card.codeGrouping === 'SPACE_4' ? 'selected' : ''}>مسافات كل 4 أرقام (7748 2910)</option>
+              <option value="DASH_4" \${studioDraft.layout.card.codeGrouping === 'DASH_4' ? 'selected' : ''}>شرطة كل 4 أرقام (7748-2910)</option>
+            </select>
+          </div>
+        \` : ''}
+        \${el.type === 'custom_text' ? \`
+          <div class="field"><label>النص المخصص</label>
+            <input type="text" value="\${escapeHtml(el.customText || '')}" oninput="updateSelectedElProp('customText', this.value)" />
+          </div>
+        \` : \`
+          <div class="form-grid" style="gap:6px;">
+            <div class="field"><label>بادئة</label><input type="text" value="\${escapeHtml(el.prefixText || '')}" oninput="updateSelectedElProp('prefixText', this.value)" /></div>
+            <div class="field"><label>لاحقة</label><input type="text" value="\${escapeHtml(el.suffixText || '')}" oninput="updateSelectedElProp('suffixText', this.value)" /></div>
+          </div>
+        \`}
+      \`;
+    }
+
+    async function saveStudioTemplate(saveAsNew) {
+      if (!studioDraft) return;
+      const name = String(studioDraft.name || '').trim();
+      if (!name) {
+        showToast('error', 'يرجى إدخال اسم القالب');
+        switchStudioTab('general');
+        return;
+      }
+      if (studioDraft.mode === 'IMAGE_OVERLAY' && !studioPendingImageDataUrl && !studioDraft.image_path) {
+        showToast('error', 'يرجى رفع صورة خلفية للقالب أو تغيير النوع إلى "قالب مرن بدون خلفية"');
+        return;
+      }
+      try {
+        const payload = {
+          name: saveAsNew ? (name + ' (نسخة)') : name,
+          mode: studioDraft.mode,
+          layout: studioDraft.layout,
+          image_width: studioDraft.image_width,
+          image_height: studioDraft.image_height,
+          default_profile_id: saveAsNew ? null : (studioDraft.default_profile_id || null),
+          is_default: saveAsNew ? false : Boolean(studioDraft.is_default),
+        };
+        if (studioPendingImageDataUrl) {
+          payload.imageDataUrl = studioPendingImageDataUrl;
+        } else if (studioDraft.image_path) {
+          payload.image_path = studioDraft.image_path;
+        } else {
+          payload.image_path = null;
+        }
+
+        let saved;
+        if (studioDraft.id && !saveAsNew) {
+          saved = await api('/api/templates/' + studioDraft.id, { method: 'PUT', body: JSON.stringify(payload) });
+        } else if (studioDraft.id && saveAsNew && !studioPendingImageDataUrl) {
+          saved = await api('/api/templates/' + studioDraft.id + '/duplicate', {
+            method: 'POST',
+            body: JSON.stringify({ name: payload.name }),
+          });
+        } else {
+          saved = await api('/api/templates', { method: 'POST', body: JSON.stringify(payload) });
+        }
+
+        activeTemplateId = saved.id;
+        closeTemplateStudio();
+        await refreshAll();
+        renderPrintPreview();
+        showToast('success', 'تم حفظ القالب "' + saved.name + '" بنجاح!');
       } catch (err) {
         showToast('error', err.message);
       }
@@ -4433,18 +6397,18 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     function loadBrandSettings() {
       try {
         const saved = JSON.parse(localStorage.getItem('radiuspro_brand') || '{}');
-        if (saved.name) document.getElementById('brand-name').value = saved.name;
-        if (saved.url) document.getElementById('brand-url').value = saved.url;
-        if (saved.phone) document.getElementById('brand-phone').value = saved.phone;
+        if (saved.name && document.getElementById('brand-name')) document.getElementById('brand-name').value = saved.name;
+        if (saved.url && document.getElementById('brand-url')) document.getElementById('brand-url').value = saved.url;
+        if (saved.phone && document.getElementById('brand-phone')) document.getElementById('brand-phone').value = saved.phone;
       } catch {}
     }
 
     function saveBrandSettings() {
       try {
         localStorage.setItem('radiuspro_brand', JSON.stringify({
-          name: document.getElementById('brand-name').value,
-          url: document.getElementById('brand-url').value,
-          phone: document.getElementById('brand-phone').value
+          name: document.getElementById('brand-name') ? document.getElementById('brand-name').value : '',
+          url: document.getElementById('brand-url') ? document.getElementById('brand-url').value : '',
+          phone: document.getElementById('brand-phone') ? document.getElementById('brand-phone').value : ''
         }));
       } catch {}
     }
@@ -4520,15 +6484,22 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
     async function refreshAll() {
       try {
-        const [sys, kpis, profiles, batches, resData, insp] = await Promise.all([
+        const [sys, kpis, profiles, batches, resData, insp, templates] = await Promise.all([
           api('/api/system/status'),
           api('/api/dashboard/kpis'),
           api('/api/profiles'),
           api('/api/vouchers/batches'),
           api('/api/resellers'),
-          api('/api/radius/inspector')
+          api('/api/radius/inspector'),
+          api('/api/templates')
         ]);
         currentProfiles = profiles || [];
+        currentTemplates = templates || [];
+        if (!currentTemplates.some((t) => Number(t.id) === Number(activeTemplateId))) {
+          const defTpl = currentTemplates.find((t) => t.is_default) || currentTemplates[0];
+          activeTemplateId = defTpl ? defTpl.id : null;
+        }
+        renderTemplatePicker();
 
         // 0. Live Engine & FreeRADIUS Status Pill + Simulate Button visibility
         const pill = document.getElementById('system-status-pill');
@@ -4913,6 +6884,52 @@ const server = http.createServer(async (req, res) => {
 
   const parsedUrl = new URL(req.url || '/', 'http://localhost:4000');
   const pathname = parsedUrl.pathname;
+
+  // Serve local offline QR encoder script
+  if (pathname === '/vendor/qrcode.js' && req.method === 'GET') {
+    try {
+      const jsContent = fs.readFileSync(QRCODE_JS_PATH);
+      res.writeHead(200, {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Cache-Control': 'public, max-age=86400',
+      });
+      return res.end(jsContent);
+    } catch {
+      return sendJson(res, 404, { message: 'ملف qrcode.js غير موجود' });
+    }
+  }
+
+  // Serve uploaded voucher template images safely
+  if (pathname.startsWith('/uploads/templates/') && req.method === 'GET') {
+    const rawSegment = pathname.slice('/uploads/templates/'.length);
+    let decodedSegment = '';
+    try {
+      decodedSegment = decodeURIComponent(rawSegment);
+    } catch {
+      return sendJson(res, 400, { message: 'اسم ملف غير صالح' });
+    }
+    if (
+      !decodedSegment ||
+      decodedSegment.includes('/') ||
+      decodedSegment.includes('\\') ||
+      decodedSegment.includes('..') ||
+      !/^[a-f0-9-]+\.(png|jpg|webp)$/i.test(decodedSegment)
+    ) {
+      return sendJson(res, 404, { message: 'صورة القالب غير موجودة' });
+    }
+    const resolvedPath = path.resolve(UPLOADS_TEMPLATES_DIR, decodedSegment);
+    if (!resolvedPath.startsWith(UPLOADS_TEMPLATES_DIR + path.sep) || !fs.existsSync(resolvedPath)) {
+      return sendJson(res, 404, { message: 'صورة القالب غير موجودة' });
+    }
+    const ext = path.extname(decodedSegment).toLowerCase();
+    const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+    res.writeHead(200, {
+      'Content-Type': mime,
+      'Cache-Control': 'public, max-age=31536000, immutable',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    return fs.createReadStream(resolvedPath).pipe(res);
+  }
 
   const actorIdHeader = Number(req.headers['x-actor-id']) || 1;
 
@@ -5401,6 +7418,88 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { success: true });
     }
 
+    if (pathname === '/api/templates' && req.method === 'GET') {
+      const list = dbStore ? await dbStore.getTemplates(actor) : store.getTemplates(actor);
+      return sendJson(res, 200, list);
+    }
+
+    if (pathname === '/api/templates' && req.method === 'POST') {
+      const body = await parseBody(req, 8 * 1024 * 1024);
+      let savedImagePath = body.image_path || null;
+      if (body.imageDataUrl) {
+        savedImagePath = saveTemplateImageDataUrl(body.imageDataUrl);
+      }
+      try {
+        const payload = { ...body, image_path: savedImagePath };
+        const created = dbStore
+          ? await dbStore.createTemplate(payload, actor)
+          : store.createTemplate(payload, actor);
+        return sendJson(res, 201, created);
+      } catch (err) {
+        if (body.imageDataUrl && savedImagePath) deleteTemplateImageFile(savedImagePath);
+        throw err;
+      }
+    }
+
+    const tplDupMatch = pathname.match(/^\/api\/templates\/(\d+)\/duplicate$/);
+    if (tplDupMatch && req.method === 'POST') {
+      const id = Number(tplDupMatch[1]);
+      const body = await parseBody(req, 8 * 1024 * 1024);
+      const source = dbStore ? await dbStore.getTemplateById(id, actor) : store.getTemplateById(id, actor);
+      let nextImagePath;
+      let createdNewFile = false;
+      if (body.imageDataUrl) {
+        nextImagePath = saveTemplateImageDataUrl(body.imageDataUrl);
+        createdNewFile = true;
+      } else if (source.image_path) {
+        nextImagePath = copyTemplateImageFile(source.image_path);
+        createdNewFile = Boolean(nextImagePath);
+      }
+      try {
+        const dupOptions = {
+          name: body.name,
+          image_path: nextImagePath !== undefined ? nextImagePath : source.image_path,
+          image_width: body.image_width !== undefined ? body.image_width : source.image_width,
+          image_height: body.image_height !== undefined ? body.image_height : source.image_height,
+        };
+        const cloned = dbStore
+          ? await dbStore.duplicateTemplate(id, dupOptions, actor)
+          : store.duplicateTemplate(id, dupOptions, actor);
+        return sendJson(res, 201, cloned);
+      } catch (err) {
+        if (createdNewFile && nextImagePath) deleteTemplateImageFile(nextImagePath);
+        throw err;
+      }
+    }
+
+    const tplByIdMatch = pathname.match(/^\/api\/templates\/(\d+)$/);
+    if (tplByIdMatch && req.method === 'PUT') {
+      const id = Number(tplByIdMatch[1]);
+      const body = await parseBody(req, 8 * 1024 * 1024);
+      let newImagePath;
+      if (body.imageDataUrl) {
+        newImagePath = saveTemplateImageDataUrl(body.imageDataUrl);
+      }
+      try {
+        const payload = newImagePath !== undefined ? { ...body, image_path: newImagePath } : body;
+        const result = dbStore
+          ? await dbStore.updateTemplate(id, payload, actor)
+          : store.updateTemplate(id, payload, actor);
+        if (result.previousImagePath) deleteTemplateImageFile(result.previousImagePath);
+        return sendJson(res, 200, result.template);
+      } catch (err) {
+        if (newImagePath) deleteTemplateImageFile(newImagePath);
+        throw err;
+      }
+    }
+
+    if (tplByIdMatch && req.method === 'DELETE') {
+      const id = Number(tplByIdMatch[1]);
+      const result = dbStore ? await dbStore.deleteTemplate(id, actor) : store.deleteTemplate(id, actor);
+      if (result.deletedImagePath) deleteTemplateImageFile(result.deletedImagePath);
+      return sendJson(res, 200, { success: true });
+    }
+
     if (pathname === '/api/radius/inspector' && req.method === 'GET') {
       if (dbStore) {
         const data = await dbStore.getRadiusInspector();
@@ -5422,7 +7521,19 @@ const server = http.createServer(async (req, res) => {
     });
     res.end(DASHBOARD_HTML);
   } catch (err) {
-    return sendJson(res, 400, { message: err.message || 'خطأ في الخادم' });
+    const status = err.statusCode || 400;
+    if (status === 413 && !res.headersSent) {
+      res.writeHead(413, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+        'Connection': 'close',
+      });
+      res.end(JSON.stringify({ message: err.message || 'حجم البيانات المرسلة يتجاوز الحد المسموح به' }), () => {
+        req.destroy();
+      });
+      return;
+    }
+    return sendJson(res, status, { message: err.message || 'خطأ في الخادم' });
   }
 });
 
