@@ -224,14 +224,14 @@ class RadiusEngine {
       resellerActor
     );
 
-    // Seed active, expired, and disabled cards + sessions with Real Modem/AP IP
-    const sampleCards = this.voucher_cards.slice(0, 12);
+    // Seed active, expired (by time / validity / data), and disabled cards + sessions with Real Modem/AP IP
+    const sampleCards = this.voucher_cards.slice(0, 13);
     sampleCards.forEach((card, idx) => {
       const modem = MODEM_AP_LIST[idx % MODEM_AP_LIST.length];
       const mac = `7A:C7:B1:E0:0${idx}:D${idx}`;
       const clientIp = `10.1.234.${10 + idx}`;
-      const upBytes = (idx + 1) * 58 * 1024 * 1024 + randomInt(100000, 5000000);
-      const downBytes = (idx + 1) * 340 * 1024 * 1024 + randomInt(1000000, 40000000);
+      const upBytes = (idx + 1) * 18 * 1024 * 1024 + randomInt(100000, 2000000);
+      const downBytes = (idx + 1) * 110 * 1024 * 1024 + randomInt(500000, 10000000);
       const usedSecs = (idx + 1) * 3650 + randomInt(60, 600);
 
       if (idx < 7) {
@@ -291,8 +291,42 @@ class RadiusEngine {
         };
         this.radacct.push(liveSession);
         this.radacct_history.push(liveSession);
-      } else if (idx < 10) {
-        card.status = 'EXPIRED';
+      } else if (idx === 7) {
+        // Expired by TIME (hours) — even with raw status still 'UNUSED' like FreeRADIUS
+        card.status = 'UNUSED';
+        card.first_used_at = new Date(Date.now() - 86400000).toISOString();
+        card.expires_at = new Date(Date.now() + 86400000 * 2).toISOString();
+        card.bound_mac = mac;
+        card.last_ip = clientIp;
+        card.last_mac = mac;
+        card.modem_ip = modem.ip;
+        card.modem_name = modem.name;
+        card.used_upload_bytes = 10 * 1024 * 1024;
+        card.used_download_bytes = 90 * 1024 * 1024;
+        card.used_uptime_seconds = 86400 * 3;
+
+        this.radacct_history.push({
+          radacctid: this.nextId(),
+          acctsessionid: `70e00${idx}`,
+          acctuniqueid: `u_exp_${this.nextId()}`,
+          username: card.username,
+          nasipaddress: '10.10.0.1',
+          modem_ip: modem.ip,
+          modem_name: modem.name,
+          nasportid: modem.name,
+          acctstarttime: card.first_used_at,
+          acctstoptime: new Date(Date.now() - 3600000).toISOString(),
+          acctsessiontime: card.used_uptime_seconds,
+          acctinputoctets: card.used_upload_bytes,
+          acctoutputoctets: card.used_download_bytes,
+          calledstationid: modem.name,
+          callingstationid: mac,
+          framedipaddress: clientIp,
+          acctterminatecause: 'Session-Timeout',
+        });
+      } else if (idx === 8) {
+        // Expired by VALIDITY (days)
+        card.status = 'UNUSED';
         card.first_used_at = new Date(Date.now() - 86400000 * 5).toISOString();
         card.expires_at = new Date(Date.now() - 86400000 * 2).toISOString();
         card.bound_mac = mac;
@@ -300,9 +334,9 @@ class RadiusEngine {
         card.last_mac = mac;
         card.modem_ip = modem.ip;
         card.modem_name = modem.name;
-        card.used_upload_bytes = 210 * 1024 * 1024;
-        card.used_download_bytes = 1516 * 1024 * 1024;
-        card.used_uptime_seconds = 86400 * 3;
+        card.used_upload_bytes = 20 * 1024 * 1024;
+        card.used_download_bytes = 180 * 1024 * 1024;
+        card.used_uptime_seconds = 7200;
 
         this.radacct_history.push({
           radacctid: this.nextId(),
@@ -323,7 +357,40 @@ class RadiusEngine {
           framedipaddress: clientIp,
           acctterminatecause: 'Session-Timeout',
         });
-      } else {
+      } else if (idx === 9) {
+        // Expired by DATA quota
+        card.status = 'UNUSED';
+        card.first_used_at = new Date(Date.now() - 86400000).toISOString();
+        card.expires_at = new Date(Date.now() + 86400000 * 2).toISOString();
+        card.bound_mac = mac;
+        card.last_ip = clientIp;
+        card.last_mac = mac;
+        card.modem_ip = modem.ip;
+        card.modem_name = modem.name;
+        card.used_upload_bytes = 210 * 1024 * 1024;
+        card.used_download_bytes = 1520 * 1024 * 1024;
+        card.used_uptime_seconds = 14400;
+
+        this.radacct_history.push({
+          radacctid: this.nextId(),
+          acctsessionid: `70e00${idx}`,
+          acctuniqueid: `u_exp_${this.nextId()}`,
+          username: card.username,
+          nasipaddress: '10.10.0.1',
+          modem_ip: modem.ip,
+          modem_name: modem.name,
+          nasportid: modem.name,
+          acctstarttime: card.first_used_at,
+          acctstoptime: new Date(Date.now() - 7200000).toISOString(),
+          acctsessiontime: card.used_uptime_seconds,
+          acctinputoctets: card.used_upload_bytes,
+          acctoutputoctets: card.used_download_bytes,
+          calledstationid: modem.name,
+          callingstationid: mac,
+          framedipaddress: clientIp,
+          acctterminatecause: 'Mikrotik-Total-Limit',
+        });
+      } else if (idx < 12) {
         card.status = 'DISABLED';
         card.is_disabled = true;
         card.modem_ip = modem.ip;
@@ -334,6 +401,37 @@ class RadiusEngine {
           attribute: 'Auth-Type',
           op: ':=',
           value: 'Reject',
+        });
+      } else {
+        // Used previously but currently offline (ACTIVE detected from radacct_history)
+        card.status = 'UNUSED';
+        card.bound_mac = mac;
+        card.last_ip = clientIp;
+        card.last_mac = mac;
+        card.modem_ip = modem.ip;
+        card.modem_name = modem.name;
+        card.used_upload_bytes = 15 * 1024 * 1024;
+        card.used_download_bytes = 85 * 1024 * 1024;
+        card.used_uptime_seconds = 1800;
+
+        this.radacct_history.push({
+          radacctid: this.nextId(),
+          acctsessionid: `70a00${idx}`,
+          acctuniqueid: `u_act_${this.nextId()}`,
+          username: card.username,
+          nasipaddress: '10.10.0.1',
+          modem_ip: modem.ip,
+          modem_name: modem.name,
+          nasportid: modem.name,
+          acctstarttime: new Date(Date.now() - 7200000).toISOString(),
+          acctstoptime: new Date(Date.now() - 5400000).toISOString(),
+          acctsessiontime: 1800,
+          acctinputoctets: card.used_upload_bytes,
+          acctoutputoctets: card.used_download_bytes,
+          calledstationid: modem.name,
+          callingstationid: mac,
+          framedipaddress: clientIp,
+          acctterminatecause: 'User-Request',
         });
       }
     });
@@ -738,6 +836,71 @@ class RadiusEngine {
     };
   }
 
+  _computeLiveCardState(card) {
+    const profile = this.profiles_meta.find((p) => p.id === card.profile_id) || null;
+    const isOnline = this.radacct.some((s) => s.username === card.username);
+    const hasReject = this.radcheck.some(
+      (r) => r.username === card.username && r.attribute === 'Auth-Type' && r.value === 'Reject'
+    );
+    const sessions = this.radacct_history.filter((s) => s.username === card.username);
+
+    let firstSessionStart = null;
+    let totalTime = 0;
+    let totalUp = 0;
+    let totalDown = 0;
+    if (sessions.length > 0) {
+      for (const s of sessions) {
+        totalTime += Number(s.acctsessiontime || 0);
+        totalUp += Number(s.acctinputoctets || 0);
+        totalDown += Number(s.acctoutputoctets || 0);
+        if (s.acctstarttime && (!firstSessionStart || new Date(s.acctstarttime) < new Date(firstSessionStart))) {
+          firstSessionStart = s.acctstarttime;
+        }
+      }
+    } else {
+      totalTime = Number(card.used_uptime_seconds || 0);
+      totalUp = Number(card.used_upload_bytes || 0);
+      totalDown = Number(card.used_download_bytes || 0);
+    }
+
+    const totalBytes = totalUp + totalDown;
+    const effectiveFirstUsedAt = card.first_used_at || firstSessionStart || null;
+    const validityDays = profile?.validity_days ?? card.validity_days ?? null;
+    let effectiveExpiresAt = card.expires_at || null;
+    if (!effectiveExpiresAt && effectiveFirstUsedAt && Number(validityDays) > 0) {
+      const d = new Date(effectiveFirstUsedAt);
+      if (!Number.isNaN(d.getTime())) {
+        effectiveExpiresAt = new Date(d.getTime() + Number(validityDays) * 86400000).toISOString();
+      }
+    }
+
+    const timeLimit = profile?.time_limit ?? card.time_limit ?? null;
+    const dataLimitMb = profile?.data_limit_mb ?? card.data_limit_mb ?? null;
+    const totalQuotaBytes = dataLimitMb && Number(dataLimitMb) > 0 ? Number(dataLimitMb) * 1048576 : null;
+
+    const isDisabled = card.status === 'DISABLED' || Boolean(card.is_disabled) || hasReject;
+    const expiredByTime = Boolean(timeLimit && Number(timeLimit) > 0 && totalTime >= Number(timeLimit));
+    const expiredByValidity = Boolean(effectiveExpiresAt && new Date(effectiveExpiresAt).getTime() <= Date.now());
+    const expiredByData = Boolean(totalQuotaBytes !== null && totalQuotaBytes > 0 && totalBytes >= totalQuotaBytes);
+    const isExpired = expiredByTime || expiredByValidity || expiredByData || card.status === 'EXPIRED';
+    const isActive = isOnline || sessions.length > 0 || Boolean(effectiveFirstUsedAt) || card.status === 'ACTIVE';
+    const effectiveStatus = isDisabled ? 'DISABLED' : (isExpired ? 'EXPIRED' : (isActive ? 'ACTIVE' : 'UNUSED'));
+
+    return {
+      status: effectiveStatus,
+      is_online: isOnline,
+      first_used_at: effectiveFirstUsedAt,
+      expires_at: effectiveExpiresAt,
+      used_uptime_seconds: totalTime,
+      used_upload_bytes: totalUp,
+      used_download_bytes: totalDown,
+      used_total_bytes: totalBytes,
+      expired_by_time: expiredByTime,
+      expired_by_validity: expiredByValidity,
+      expired_by_data: expiredByData,
+    };
+  }
+
   /**
    * Retrieves full User/Card Details matching MikroTik User Manager + Sessions History
    */
@@ -753,28 +916,19 @@ class RadiusEngine {
       .slice()
       .reverse();
 
-    const usedUploadBytes = activeSession
-      ? activeSession.acctinputoctets
-      : card.used_upload_bytes || 0;
-    const usedDownloadBytes = activeSession
-      ? activeSession.acctoutputoctets
-      : card.used_download_bytes || 0;
-    const usedTotalBytes = usedUploadBytes + usedDownloadBytes;
-    const usedUptimeSeconds = activeSession
-      ? activeSession.acctsessiontime
-      : card.used_uptime_seconds || 0;
-
+    const live = this._computeLiveCardState(card);
     const totalLimitSeconds = profile?.time_limit || null;
     const remainingSeconds = totalLimitSeconds
-      ? Math.max(0, totalLimitSeconds - usedUptimeSeconds)
+      ? Math.max(0, totalLimitSeconds - live.used_uptime_seconds)
       : null;
     const dataLimitMb = profile?.data_limit_mb ?? null;
-    const totalQuotaBytes = dataLimitMb ? Number(dataLimitMb) * 1024 * 1024 : null;
-    const remainingBytes = totalQuotaBytes !== null ? Math.max(0, totalQuotaBytes - usedTotalBytes) : null;
+    const totalQuotaBytes = dataLimitMb ? Number(dataLimitMb) * 1048576 : null;
+    const remainingBytes = totalQuotaBytes !== null ? Math.max(0, totalQuotaBytes - live.used_total_bytes) : null;
 
     return {
       card: {
         ...card,
+        ...live,
         profile_name: profile?.name || card.profile_name,
         profile_display_name: profile?.display_name || card.profile_display_name,
         speed_limit: card.custom_rate_limit || profile?.speed_limit || '',
@@ -782,18 +936,13 @@ class RadiusEngine {
         time_limit: totalLimitSeconds,
         validity_days: profile?.validity_days ?? null,
         price: profile?.price ?? card.price ?? 0,
-        used_upload_bytes: usedUploadBytes,
-        used_download_bytes: usedDownloadBytes,
-        used_total_bytes: usedTotalBytes,
         remaining_bytes: remainingBytes,
-        used_uptime_seconds: usedUptimeSeconds,
         remaining_seconds: remainingSeconds,
         last_ip: activeSession?.framedipaddress || card.last_ip || 'غير معروف',
         last_mac: activeSession?.callingstationid || card.last_mac || 'غير معروف',
         modem_ip: activeSession?.modem_ip || card.modem_ip || 'غير متصل',
         modem_name: activeSession?.modem_name || card.modem_name || '-',
-        last_seen: activeSession ? 'متصل الآن (Active)' : card.expires_at || 'غير معروف',
-        is_online: Boolean(activeSession),
+        last_seen: activeSession ? 'متصل الآن (Active)' : (live.expires_at || 'غير معروف'),
       },
       sessions,
       availableProfiles: this.profiles_meta,
@@ -967,6 +1116,9 @@ class RadiusEngine {
         card.used_upload_bytes = 0;
         card.used_download_bytes = 0;
         card.used_uptime_seconds = 0;
+        this.radacct_history = this.radacct_history.filter(
+          (s) => !(s.username === username && s.acctstoptime !== null)
+        );
         const active = this.radacct.find((s) => s.username === username);
         if (active) {
           active.acctinputoctets = 0;
@@ -986,6 +1138,7 @@ class RadiusEngine {
       card.expires_at = null;
       card.is_disabled = false;
       card.status = 'UNUSED';
+      this.radacct_history = this.radacct_history.filter((s) => s.username !== username);
       this.radcheck = this.radcheck.filter(
         (r) =>
           !(
@@ -1013,10 +1166,11 @@ class RadiusEngine {
   }
 
   _filterCardsList(actor, filters = {}, { includeStatus = true } = {}) {
-    let list =
+    let list = (
       actor.role === 'SUPER_ADMIN'
         ? this.voucher_cards
-        : this.voucher_cards.filter((c) => c.reseller_id === actor.id);
+        : this.voucher_cards.filter((c) => c.reseller_id === actor.id)
+    ).map((c) => ({ ...c, ...this._computeLiveCardState(c) }));
 
     if (actor.role === 'SUPER_ADMIN' && filters.resellerId && filters.resellerId !== 'ALL') {
       list = list.filter((c) => String(c.reseller_id) === String(filters.resellerId));
@@ -1032,6 +1186,17 @@ class RadiusEngine {
 
     if (includeStatus && filters.status && filters.status !== 'ALL') {
       list = list.filter((c) => c.status === filters.status);
+    }
+
+    const expReason = String(filters.expiredReason || 'ALL').toUpperCase();
+    if (includeStatus && (filters.status === 'EXPIRED' || expReason !== 'ALL')) {
+      if (expReason === 'TIME') {
+        list = list.filter((c) => c.status === 'EXPIRED' && c.expired_by_time);
+      } else if (expReason === 'VALIDITY') {
+        list = list.filter((c) => c.status === 'EXPIRED' && c.expired_by_validity);
+      } else if (expReason === 'DATA') {
+        list = list.filter((c) => c.status === 'EXPIRED' && c.expired_by_data);
+      }
     }
 
     const olderDays = Number(filters.expiredOlderThanDays);
@@ -1067,9 +1232,16 @@ class RadiusEngine {
 
     const baseList = this._filterCardsList(actor, filters, { includeStatus: false });
     const statusCounts = { ALL: baseList.length, UNUSED: 0, ACTIVE: 0, EXPIRED: 0, DISABLED: 0 };
+    const expiredReasonCounts = { ALL: 0, TIME: 0, VALIDITY: 0, DATA: 0 };
     for (const c of baseList) {
       if (Object.prototype.hasOwnProperty.call(statusCounts, c.status)) {
         statusCounts[c.status] += 1;
+      }
+      if (c.status === 'EXPIRED') {
+        expiredReasonCounts.ALL += 1;
+        if (c.expired_by_time) expiredReasonCounts.TIME += 1;
+        if (c.expired_by_validity) expiredReasonCounts.VALIDITY += 1;
+        if (c.expired_by_data) expiredReasonCounts.DATA += 1;
       }
     }
 
@@ -1094,13 +1266,7 @@ class RadiusEngine {
     const totalPages = Math.max(1, Math.ceil(total / limit));
     const safePage = Math.min(requestedPage, totalPages);
     const offset = (safePage - 1) * limit;
-    const pageRows = list.slice(offset, offset + limit);
-
-    const activeSet = new Set(this.radacct.map((s) => s.username));
-    const enriched = pageRows.map((c) => ({
-      ...c,
-      is_online: activeSet.has(c.username),
-    }));
+    const enriched = list.slice(offset, offset + limit);
 
     return {
       count: enriched.length,
@@ -1112,6 +1278,7 @@ class RadiusEngine {
         totalPages,
       },
       statusCounts,
+      expiredReasonCounts,
     };
   }
 
@@ -1127,9 +1294,9 @@ class RadiusEngine {
           .map((u) => String(u || '').trim())
           .filter(Boolean)
       );
-      rows = this.voucher_cards.filter(
-        (c) => wanted.has(c.username) && (isSuper || c.reseller_id === actor.id)
-      );
+      rows = this.voucher_cards
+        .filter((c) => wanted.has(c.username) && (isSuper || c.reseller_id === actor.id))
+        .map((c) => ({ ...c, ...this._computeLiveCardState(c) }));
     }
 
     const onlineSet = new Set(this.radacct.map((s) => s.username));
@@ -1526,33 +1693,47 @@ function detectImageMagicExt(buf) {
 }
 
 function saveTemplateImageDataUrl(dataUrl) {
-  const match = String(dataUrl || '').match(/^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=\s]+)$/i);
-  if (!match) {
+  const str = String(dataUrl || '').trim();
+  const commaIdx = str.indexOf(',');
+  if (commaIdx === -1) {
     const err = new Error('صيغة الصورة غير مدعومة. المسموح: PNG أو JPG أو WebP فقط');
     err.statusCode = 400;
     throw err;
   }
-  const declaredMime = match[1].toLowerCase();
-  const expectedExt = TEMPLATE_IMAGE_MIME_MAP[declaredMime];
-  const base64Clean = match[2].replace(/\s+/g, '');
+  const header = str.slice(0, commaIdx).toLowerCase();
+  if (!header.startsWith('data:image/') || !header.endsWith(';base64')) {
+    const err = new Error('صيغة الصورة غير مدعومة. المسموح: PNG أو JPG أو WebP فقط');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const base64Clean = str.slice(commaIdx + 1).replace(/\s+/g, '');
   const buffer = Buffer.from(base64Clean, 'base64');
 
-  if (buffer.length === 0 || buffer.length > 5 * 1024 * 1024) {
-    const err = new Error('حجم صورة القالب يجب ألا يتجاوز 5 ميجابايت');
+  if (buffer.length === 0 || buffer.length > 10 * 1024 * 1024) {
+    const err = new Error('حجم صورة القالب يجب ألا يتجاوز 10 ميجابايت');
     err.statusCode = 400;
     throw err;
   }
 
   const detectedExt = detectImageMagicExt(buffer);
-  if (!detectedExt || detectedExt !== expectedExt) {
-    const err = new Error('محتوى ملف الصورة غير صالح أو لا يطابق الصيغة المعلنة');
+  if (!detectedExt) {
+    const err = new Error('محتوى ملف الصورة غير صالح. يرجى رفع صورة PNG أو JPG أو WebP حقيقية');
     err.statusCode = 400;
     throw err;
   }
 
   const filename = `${randomUUID()}.${detectedExt}`;
-  fs.mkdirSync(UPLOADS_TEMPLATES_DIR, { recursive: true });
-  fs.writeFileSync(path.join(UPLOADS_TEMPLATES_DIR, filename), buffer);
+  try {
+    fs.mkdirSync(UPLOADS_TEMPLATES_DIR, { recursive: true });
+    fs.writeFileSync(path.join(UPLOADS_TEMPLATES_DIR, filename), buffer);
+  } catch (e) {
+    const err = new Error(
+      `تعذر حفظ صورة القالب في المجلد uploads/templates — تحقق من صلاحيات الكتابة: ${e.code || e.message}`
+    );
+    err.statusCode = 500;
+    throw err;
+  }
   return `/uploads/templates/${filename}`;
 }
 
@@ -2221,13 +2402,21 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       flex-wrap: wrap;
       gap: 8px;
     }
-    /* Toast */
+    /* Toast (floats above modals) */
     #toast-box {
-      margin: 12px 26px 0;
+      position: fixed;
+      top: 16px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 20000;
+      margin: 0;
+      width: auto;
+      max-width: min(680px, 92vw);
       padding: 11px 16px;
       border-radius: 11px;
       font-size: 13px;
       font-weight: 700;
+      box-shadow: 0 12px 32px rgba(15, 23, 42, 0.25);
       display: none;
     }
     /* Pagination, Multi-Select & Bulk Action Bar */
@@ -2840,7 +3029,6 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       }
       .topbar { padding: 12px 16px; }
       .content { padding: 16px; }
-      #toast-box { margin: 10px 16px 0; }
     }
     @media screen and (max-width: 900px) {
       .voucher-grid-40, .voucher-grid-30 { grid-template-columns: repeat(2, 1fr); }
@@ -2860,7 +3048,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         word-break: break-word;
       }
       .content { padding: 12px; }
-      #toast-box { margin: 10px 12px 0; font-size: 12px; padding: 10px 12px; }
+      #toast-box { top: 10px; font-size: 12px; padding: 10px 12px; }
       .card { padding: 14px; border-radius: 14px; margin-bottom: 14px; }
       .card-title { font-size: 14px; gap: 8px; }
       .kpi-grid-5 { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px; }
@@ -3109,6 +3297,17 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
                 </select>
               </label>
               <span id="cards-count-label" style="font-size:12px; font-weight:800; color:#475569;"></span>
+            </div>
+          </div>
+
+          <!-- Contextual Expired Reason Sub-Filters (Shown only in Expired tab) -->
+          <div id="cards-expired-subfilters" style="display:none; align-items:center; flex-wrap:wrap; gap:8px; padding:10px 12px; margin-bottom:14px; background:#fff7ed; border:1px solid #fed7aa; border-radius:10px;">
+            <span style="font-size:12px; font-weight:800; color:#9a3412;">تصفية المنتهية حسب السبب:</span>
+            <div class="filter-pills" id="cards-expired-reason-pills">
+              <button type="button" class="pill-btn active" onclick="filterExpiredByReason('ALL')" data-exp-reason="ALL">الكل <span class="pill-count" id="exp-cnt-ALL">0</span></button>
+              <button type="button" class="pill-btn" onclick="filterExpiredByReason('TIME')" data-exp-reason="TIME">⏱️ انتهت ساعات الاستخدام <span class="pill-count" id="exp-cnt-TIME">0</span></button>
+              <button type="button" class="pill-btn" onclick="filterExpiredByReason('VALIDITY')" data-exp-reason="VALIDITY">📅 انتهت الصلاحية <span class="pill-count" id="exp-cnt-VALIDITY">0</span></button>
+              <button type="button" class="pill-btn" onclick="filterExpiredByReason('DATA')" data-exp-reason="DATA">📊 انتهى حجم البيانات <span class="pill-count" id="exp-cnt-DATA">0</span></button>
             </div>
           </div>
 
@@ -3840,10 +4039,12 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         </div>
       </div>
 
+      <div id="studio-error-banner" style="display:none; background:#fef2f2; color:#991b1b; border-top:1px solid #fecaca; padding:9px 16px; font-size:12.5px; font-weight:700;"></div>
+
       <div class="studio-footer">
         <div style="display:flex; gap:8px; flex-wrap:wrap;">
-          <button type="button" class="btn btn-primary" onclick="saveStudioTemplate(false)">💾 حفظ القالب</button>
-          <button type="button" class="btn btn-amber" onclick="saveStudioTemplate(true)">📋 حفظ كقالب جديد (نسخة)</button>
+          <button type="button" id="studio-save-btn" class="btn btn-primary" onclick="saveStudioTemplate(false)">💾 حفظ القالب</button>
+          <button type="button" id="studio-save-as-new-btn" class="btn btn-amber" onclick="saveStudioTemplate(true)">📋 حفظ كقالب جديد (نسخة)</button>
         </div>
         <button type="button" class="btn btn-light" onclick="closeTemplateStudio()">إغلاق</button>
       </div>
@@ -3854,6 +4055,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     let currentTab = 'dashboard';
     let currentActorId = 1;
     let currentCardsStatusFilter = 'ALL';
+    let currentExpiredReasonFilter = 'ALL';
+    let currentExpiredReasonCounts = { ALL: 0, TIME: 0, VALIDITY: 0, DATA: 0 };
     let currentPrintableBatch = null;
     let currentProfiles = [];
     let currentTemplates = [];
@@ -4068,8 +4271,14 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           ...(options.headers || {})
         }
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.message || 'خطأ في العملية');
+      const rawText = await res.text();
+      let data = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        data = { message: rawText ? rawText.slice(0, 200) : ('خطأ من الخادم (HTTP ' + res.status + ')') };
+      }
+      if (!res.ok) throw new Error(data.message || ('خطأ في العملية (HTTP ' + res.status + ')'));
       return data;
     }
 
@@ -4098,6 +4307,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       if (tab === 'cards') {
         if (statusFilter) {
           currentCardsStatusFilter = statusFilter;
+          if (statusFilter !== 'EXPIRED') currentExpiredReasonFilter = 'ALL';
           cardsPage = 1;
           clearCardsSelection(false);
           updateStatusPillsUI();
@@ -4109,10 +4319,31 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       }
     }
 
+    function updateExpiredReasonPillsUI() {
+      document.querySelectorAll('#cards-expired-reason-pills .pill-btn').forEach((btn) => {
+        btn.classList.toggle('active', btn.getAttribute('data-exp-reason') === currentExpiredReasonFilter);
+      });
+    }
+
+    function updateExpiredReasonCountsUI(counts) {
+      if (!counts) return;
+      currentExpiredReasonCounts = counts;
+      ['ALL', 'TIME', 'VALIDITY', 'DATA'].forEach((r) => {
+        const el = document.getElementById('exp-cnt-' + r);
+        if (el) el.textContent = Number(counts[r] || 0).toLocaleString('en-US');
+      });
+      updateExpiredReasonPillsUI();
+    }
+
     function updateStatusPillsUI() {
       document.querySelectorAll('#cards-status-pills .pill-btn').forEach((btn) => {
         btn.classList.toggle('active', btn.getAttribute('data-status') === currentCardsStatusFilter);
       });
+      const expSub = document.getElementById('cards-expired-subfilters');
+      if (expSub) {
+        expSub.style.display = currentCardsStatusFilter === 'EXPIRED' ? 'flex' : 'none';
+      }
+      updateExpiredReasonPillsUI();
       const cleanupBtn = document.getElementById('expired-cleanup-btn');
       if (cleanupBtn) {
         const expCount = Number(currentCardsStatusCounts.EXPIRED || 0);
@@ -4122,9 +4353,20 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
     function filterCardsByStatus(status) {
       currentCardsStatusFilter = status;
+      if (status !== 'EXPIRED') {
+        currentExpiredReasonFilter = 'ALL';
+      }
       cardsPage = 1;
       clearCardsSelection(false);
       updateStatusPillsUI();
+      loadCardsDirectory();
+    }
+
+    function filterExpiredByReason(reason) {
+      currentExpiredReasonFilter = reason || 'ALL';
+      cardsPage = 1;
+      clearCardsSelection(false);
+      updateExpiredReasonPillsUI();
       loadCardsDirectory();
     }
 
@@ -4221,6 +4463,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     function getCurrentCardsFilters(extra = {}) {
       return {
         status: currentCardsStatusFilter,
+        expiredReason: currentCardsStatusFilter === 'EXPIRED' ? currentExpiredReasonFilter : 'ALL',
         profileId: document.getElementById('cards-profile-filter')?.value || 'ALL',
         batchId: document.getElementById('cards-batch-filter')?.value || 'ALL',
         resellerId: currentActorRole === 'SUPER_ADMIN'
@@ -4433,6 +4676,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       try {
         const qs =
           'status=' + encodeURIComponent(f.status) +
+          '&expiredReason=' + encodeURIComponent(f.expiredReason || 'ALL') +
           '&profileId=' + encodeURIComponent(f.profileId) +
           '&batchId=' + encodeURIComponent(f.batchId) +
           '&resellerId=' + encodeURIComponent(f.resellerId) +
@@ -4452,6 +4696,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         };
         cardsPage = currentCardsPagination.page || 1;
         if (data.statusCounts) updateCardsStatusCountsUI(data.statusCounts);
+        if (data.expiredReasonCounts) updateExpiredReasonCountsUI(data.expiredReasonCounts);
 
         const totalFiltered = Number(currentCardsPagination.total || 0);
         document.getElementById('cards-count-label').textContent =
@@ -4467,10 +4712,21 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
         tbody.innerHTML = currentPageCards.map((c, idx) => {
           let statusBadge = '';
-          if (c.status === 'ACTIVE') statusBadge = '<span class="tag tag-emerald">نشط</span>';
-          else if (c.status === 'UNUSED') statusBadge = '<span class="tag tag-indigo">متاح (جديد)</span>';
-          else if (c.status === 'EXPIRED') statusBadge = '<span class="tag tag-amber">منتهي</span>';
-          else statusBadge = '<span class="tag tag-red">معطل</span>';
+          if (c.status === 'ACTIVE') {
+            statusBadge = '<span class="tag tag-emerald">نشط</span>' +
+              (c.is_online ? '<div style="margin-top:3px;"><span class="tag tag-emerald" style="font-size:10px; background:#dcfce7; color:#166534;">🟢 متصل الآن</span></div>' : '');
+          } else if (c.status === 'UNUSED') {
+            statusBadge = '<span class="tag tag-indigo">متاح (جديد)</span>';
+          } else if (c.status === 'EXPIRED') {
+            const reasons = [];
+            if (c.expired_by_time) reasons.push('⏱️ ساعات الاستخدام');
+            if (c.expired_by_validity) reasons.push('📅 الصلاحية');
+            if (c.expired_by_data) reasons.push('📊 حجم البيانات');
+            statusBadge = '<span class="tag tag-amber">منتهي</span>' +
+              (reasons.length ? '<div style="margin-top:3px; font-size:10px; font-weight:700; color:#9a3412;">' + reasons.join(' • ') + '</div>' : '');
+          } else {
+            statusBadge = '<span class="tag tag-red">معطل</span>';
+          }
 
           const upB = Number(c.used_upload_bytes) || 0;
           const downB = Number(c.used_download_bytes) || 0;
@@ -4675,13 +4931,21 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       try {
         const filters = getCurrentCardsFilters({
           status: 'EXPIRED',
+          expiredReason: currentExpiredReasonFilter,
           expiredOlderThanDays: days
         });
         const preview = await api('/api/vouchers/cards/bulk-preview', {
           method: 'POST',
           body: JSON.stringify({ selectAllFiltered: true, filters })
         });
-        box.innerHTML = 'عدد الكروت المنتهية التي سيتم حذفها نهائياً: <b class="mono">' + preview.total.toLocaleString('en-US') + '</b> كرت';
+        const scopeNames = {
+          ALL: 'جميع الكروت المنتهية',
+          TIME: 'المنتهية بسبب ساعات الاستخدام',
+          VALIDITY: 'المنتهية بسبب الصلاحية',
+          DATA: 'المنتهية بسبب حجم البيانات',
+        };
+        const scopeTxt = scopeNames[currentExpiredReasonFilter] || scopeNames.ALL;
+        box.innerHTML = 'النطاق: <b>' + scopeTxt + '</b><br/>عدد الكروت المنتهية التي سيتم حذفها نهائياً: <b class="mono">' + preview.total.toLocaleString('en-US') + '</b> كرت';
         btn.disabled = preview.total === 0;
       } catch (e) {
         box.textContent = '⚠️ ' + e.message;
@@ -4701,6 +4965,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       try {
         const filters = getCurrentCardsFilters({
           status: 'EXPIRED',
+          expiredReason: currentExpiredReasonFilter,
           expiredOlderThanDays: days
         });
         const res = await api('/api/vouchers/cards/bulk-action', {
@@ -5185,7 +5450,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         },
         elements: [
           { id: 'el_qr', type: 'qr', visible: true, xPct: isClassic ? 67 : 24.5, yPct: isClassic ? 24 : 27, wPct: isClassic ? 28 : 18.5, hPct: isClassic ? 52 : 45, fgColor: '#0f172a', bgColor: '#ffffff', qrMargin: 1, ecc: 'M' },
-          { id: 'el_pin', type: 'username', visible: true, xPct: isClassic ? 4 : 47, yPct: isClassic ? 40 : 50, wPct: isClassic ? 60 : 29, hPct: isClassic ? 26 : 18, fontFamily: 'Cairo, Tahoma, monospace', fontSizeCqw: isClassic ? 6.8 : 5.5, fontWeight: '800', color: '#0b2545', bgColor: isClassic ? '#f1f5f9' : 'transparent', align: 'center', direction: 'ltr', letterSpacingEm: 0.06, prefixText: '', suffixText: '' },
+          { id: 'el_pin', type: 'username', visible: true, xPct: isClassic ? 4 : 47, yPct: isClassic ? 40 : 50, wPct: isClassic ? 60 : 33, hPct: isClassic ? 26 : 18, fontFamily: 'Cairo, Tahoma, monospace', fontSizeCqw: isClassic ? 6.8 : 4.5, fontWeight: '800', color: '#0b2545', bgColor: isClassic ? '#f1f5f9' : 'transparent', align: 'center', direction: 'ltr', letterSpacingEm: 0.04, prefixText: '', suffixText: '' },
           { id: 'el_pass', type: 'password', visible: false, xPct: isClassic ? 4 : 47, yPct: isClassic ? 64 : 69, wPct: isClassic ? 60 : 29, hPct: isClassic ? 16 : 12, fontFamily: 'monospace', fontSizeCqw: 4.2, fontWeight: '700', color: '#334155', bgColor: 'transparent', align: 'center', direction: 'ltr', letterSpacingEm: 0.04, prefixText: 'كلمة المرور: ', suffixText: '' },
           { id: 'el_serial', type: 'serial', visible: isClassic, xPct: isClassic ? 4 : 70, yPct: isClassic ? 84 : 86, wPct: isClassic ? 46 : 24, hPct: isClassic ? 12 : 10, fontFamily: 'monospace', fontSizeCqw: isClassic ? 3.2 : 2.8, fontWeight: '600', color: '#64748b', bgColor: 'transparent', align: isClassic ? 'left' : 'right', direction: 'ltr', letterSpacingEm: 0, prefixText: '', suffixText: '' },
           { id: 'el_profile', type: 'profile_name', visible: isClassic, xPct: 4, yPct: 22, wPct: 60, hPct: 16, fontFamily: 'Cairo, Tahoma, sans-serif', fontSizeCqw: 4.0, fontWeight: '700', color: '#475569', bgColor: 'transparent', align: 'right', direction: 'rtl', letterSpacingEm: 0, prefixText: '', suffixText: '' },
@@ -5700,12 +5965,25 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       }
     }
 
+    function setStudioError(msg) {
+      const banner = document.getElementById('studio-error-banner');
+      if (!banner) return;
+      if (!msg) {
+        banner.style.display = 'none';
+        banner.textContent = '';
+      } else {
+        banner.style.display = 'block';
+        banner.textContent = '⚠️ ' + msg;
+      }
+    }
+
     // --- Visual Template Studio Functions ---
     function openTemplateStudio(templateId, isCloneMode) {
       studioPendingImageDataUrl = null;
       studioMiniSheet = false;
       studioZoom = 100;
       studioIsClonePrompt = Boolean(isCloneMode);
+      setStudioError('');
       const zoomRange = document.getElementById('studio-zoom-range');
       if (zoomRange) zoomRange.value = '100';
       const zoomLbl = document.getElementById('studio-zoom-label');
@@ -5735,6 +6013,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         ? ('🎨 تعديل القالب: ' + studioDraft.name)
         : '🎨 إنشاء قالب كرت مخصص جديد';
       document.getElementById('studio-clone-hint').style.display = studioIsClonePrompt ? 'inline-flex' : 'none';
+      const saveAsNewBtn = document.getElementById('studio-save-as-new-btn');
+      if (saveAsNewBtn) saveAsNewBtn.style.display = studioDraft.id ? 'inline-flex' : 'none';
 
       populateStudioInspector();
       switchStudioTab('general');
@@ -5832,12 +6112,20 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       const file = ev.target.files && ev.target.files[0];
       ev.target.value = '';
       if (!file || !studioDraft) return;
-      if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
-        showToast('error', 'يُسمح برفع صور PNG أو JPG أو WebP فقط');
+      setStudioError('');
+      const extName = String(file.name || '').toLowerCase();
+      const allowedExt = extName.endsWith('.png') || extName.endsWith('.jpg') || extName.endsWith('.jpeg') || extName.endsWith('.webp');
+      const allowedMime = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp'].includes(file.type) || (!file.type && allowedExt);
+      if (!allowedMime) {
+        const msg = 'يُسمح برفع صور PNG أو JPG أو WebP فقط';
+        setStudioError(msg);
+        showToast('error', msg);
         return;
       }
-      if (file.size > 5 * 1024 * 1024) {
-        showToast('error', 'حجم الصورة يتجاوز 5 ميجابايت');
+      if (file.size > 10 * 1024 * 1024) {
+        const msg = 'حجم الصورة يتجاوز الحد المسموح (10 ميجابايت)';
+        setStudioError(msg);
+        showToast('error', msg);
         return;
       }
       const reader = new FileReader();
@@ -5858,6 +6146,11 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           renderStudioCanvas();
           updateStudioMetricsUI();
           showToast('success', 'تم تحميل الصورة (' + probe.naturalWidth + '×' + probe.naturalHeight + 'px)');
+        };
+        probe.onerror = () => {
+          const msg = 'تعذر قراءة ملف الصورة المحدد';
+          setStudioError(msg);
+          showToast('error', msg);
         };
         probe.src = dataUrl;
       };
@@ -6224,16 +6517,36 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
     async function saveStudioTemplate(saveAsNew) {
       if (!studioDraft) return;
-      const name = String(studioDraft.name || '').trim();
+      setStudioError('');
+      const nameInput = document.getElementById('st-name');
+      const profInput = document.getElementById('st-default-profile');
+      const defInput = document.getElementById('st-is-default');
+      const name = String((nameInput ? nameInput.value : studioDraft.name) || '').trim();
+      studioDraft.name = name;
+      if (profInput) studioDraft.default_profile_id = profInput.value ? Number(profInput.value) : null;
+      if (defInput) studioDraft.is_default = Boolean(defInput.checked);
+
       if (!name) {
-        showToast('error', 'يرجى إدخال اسم القالب');
+        const msg = 'يرجى إدخال اسم القالب';
+        setStudioError(msg);
+        showToast('error', msg);
         switchStudioTab('general');
         return;
       }
       if (studioDraft.mode === 'IMAGE_OVERLAY' && !studioPendingImageDataUrl && !studioDraft.image_path) {
-        showToast('error', 'يرجى رفع صورة خلفية للقالب أو تغيير النوع إلى "قالب مرن بدون خلفية"');
+        const msg = 'يرجى رفع صورة خلفية للقالب أو تغيير النوع إلى "قالب مرن بدون خلفية"';
+        setStudioError(msg);
+        showToast('error', msg);
         return;
       }
+
+      const saveBtn = document.getElementById('studio-save-btn');
+      const saveNewBtn = document.getElementById('studio-save-as-new-btn');
+      const origSaveTxt = saveBtn ? saveBtn.textContent : '💾 حفظ القالب';
+      const origNewTxt = saveNewBtn ? saveNewBtn.textContent : '📋 حفظ كقالب جديد (نسخة)';
+      if (saveBtn) { saveBtn.disabled = true; if (!saveAsNew) saveBtn.textContent = '⏳ جاري الحفظ...'; }
+      if (saveNewBtn) { saveNewBtn.disabled = true; if (saveAsNew) saveNewBtn.textContent = '⏳ جاري الحفظ...'; }
+
       try {
         const payload = {
           name: saveAsNew ? (name + ' (نسخة)') : name,
@@ -6270,7 +6583,12 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         renderPrintPreview();
         showToast('success', 'تم حفظ القالب "' + saved.name + '" بنجاح!');
       } catch (err) {
-        showToast('error', err.message);
+        const msg = (err && err.message) ? err.message : 'فشل حفظ القالب';
+        setStudioError(msg);
+        showToast('error', msg);
+      } finally {
+        if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = origSaveTxt; }
+        if (saveNewBtn) { saveNewBtn.disabled = false; saveNewBtn.textContent = origNewTxt; }
       }
     }
 
@@ -6956,9 +7274,10 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, kpis);
       }
       const isSuper = actor.role === 'SUPER_ADMIN';
-      const ownedCards = isSuper
+      const ownedCards = (isSuper
         ? store.voucher_cards
-        : store.voucher_cards.filter((c) => c.reseller_id === actor.id);
+        : store.voucher_cards.filter((c) => c.reseller_id === actor.id)
+      ).map((c) => ({ ...c, ...store._computeLiveCardState(c) }));
       const ownedUsernames = new Set(ownedCards.map((c) => c.username));
       const activeSessions = isSuper
         ? store.radacct
@@ -7016,6 +7335,7 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/vouchers/cards' && req.method === 'GET') {
       const filters = {
         status: parsedUrl.searchParams.get('status') || 'ALL',
+        expiredReason: parsedUrl.searchParams.get('expiredReason') || 'ALL',
         profileId: parsedUrl.searchParams.get('profileId') || 'ALL',
         batchId: parsedUrl.searchParams.get('batchId') || 'ALL',
         resellerId: parsedUrl.searchParams.get('resellerId') || 'ALL',
@@ -7424,7 +7744,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/templates' && req.method === 'POST') {
-      const body = await parseBody(req, 8 * 1024 * 1024);
+      const body = await parseBody(req, 15 * 1024 * 1024);
       let savedImagePath = body.image_path || null;
       if (body.imageDataUrl) {
         savedImagePath = saveTemplateImageDataUrl(body.imageDataUrl);
@@ -7444,7 +7764,7 @@ const server = http.createServer(async (req, res) => {
     const tplDupMatch = pathname.match(/^\/api\/templates\/(\d+)\/duplicate$/);
     if (tplDupMatch && req.method === 'POST') {
       const id = Number(tplDupMatch[1]);
-      const body = await parseBody(req, 8 * 1024 * 1024);
+      const body = await parseBody(req, 15 * 1024 * 1024);
       const source = dbStore ? await dbStore.getTemplateById(id, actor) : store.getTemplateById(id, actor);
       let nextImagePath;
       let createdNewFile = false;
@@ -7475,7 +7795,7 @@ const server = http.createServer(async (req, res) => {
     const tplByIdMatch = pathname.match(/^\/api\/templates\/(\d+)$/);
     if (tplByIdMatch && req.method === 'PUT') {
       const id = Number(tplByIdMatch[1]);
-      const body = await parseBody(req, 8 * 1024 * 1024);
+      const body = await parseBody(req, 15 * 1024 * 1024);
       let newImagePath;
       if (body.imageDataUrl) {
         newImagePath = saveTemplateImageDataUrl(body.imageDataUrl);
@@ -7521,6 +7841,7 @@ const server = http.createServer(async (req, res) => {
     });
     res.end(DASHBOARD_HTML);
   } catch (err) {
+    console.error('[API ERROR]', req.method, pathname, err?.message || err);
     const status = err.statusCode || 400;
     if (status === 413 && !res.headersSent) {
       res.writeHead(413, {
