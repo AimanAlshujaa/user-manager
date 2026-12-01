@@ -4776,6 +4776,12 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         updateBulkSelectionUI();
       } catch (e) {
         if (e && e.name === 'AbortError') return;
+        const tbody = document.getElementById('cards-tbody');
+        if (tbody) {
+          tbody.innerHTML = '<tr><td colspan="11" style="text-align:center; padding:28px; color:#dc2626; font-weight:700;">⚠️ تعذر تحميل الكروت: ' + escapeHtml(e.message || 'خطأ في الخادم') + '</td></tr>';
+        }
+        const lbl = document.getElementById('cards-count-label');
+        if (lbl) lbl.textContent = 'خطأ في التحميل';
         showToast('error', e.message || 'تعذر تحميل قائمة الكروت');
       } finally {
         if (wrap) wrap.classList.remove('is-loading');
