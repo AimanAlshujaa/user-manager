@@ -395,7 +395,7 @@ export const BatchVoucherGenerator: React.FC<Props> = ({
                           {networkBrandName}
                         </span>
                         <span className="bg-slate-900 text-white font-bold px-1.5 py-0.2 rounded text-[9px]">
-                          {selectedProfile ? `${selectedProfile.price} ر.س` : ''}
+                          {selectedProfile ? `${selectedProfile.price} ر.ي` : ''}
                         </span>
                       </div>
 

@@ -400,9 +400,9 @@ class DemoRadiusStore {
     if (reseller.role !== 'SUPER_ADMIN') {
       if (totalCost > reseller.balance + reseller.credit_limit) {
         throw new Error(
-          `رصيد الموزع غير كافٍ. التكلفة المطلوبة: ${totalCost} ر.س، الرصيد المتاح (شامل الائتمان): ${(
+          `رصيد الموزع غير كافٍ. التكلفة المطلوبة: ${totalCost} ر.ي، الرصيد المتاح (شامل الائتمان): ${(
             reseller.balance + reseller.credit_limit
-          ).toFixed(2)} ر.س`
+          ).toFixed(2)} ر.ي`
         );
       }
     }

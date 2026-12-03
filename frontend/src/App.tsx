@@ -326,7 +326,7 @@ export default function App() {
         method: 'POST',
         body: JSON.stringify({ amount, description: 'شحن رصيد فوري من الإدارة' }),
       });
-      showBanner('success', `تم شحن ${amount} ر.س في محفظة الموزع`);
+      showBanner('success', `تم شحن ${amount} ر.ي في محفظة الموزع`);
       loadAllData();
     } catch (err: any) {
       showBanner('error', err.message);
@@ -451,7 +451,7 @@ export default function App() {
           {currentActor && (
             <div className="flex items-center justify-between text-xs pt-1 border-t border-slate-700/80">
               <span className="text-slate-400">الرصيد الحالي:</span>
-              <span className="font-bold text-emerald-400">{currentActor.balance} ر.س</span>
+              <span className="font-bold text-emerald-400">{currentActor.balance} ر.ي</span>
             </div>
           )}
         </div>
@@ -573,10 +573,10 @@ export default function App() {
                   <div className="min-w-0">
                     <p className="text-xs font-bold text-slate-500">مبيعات الدفعات اليومية</p>
                     <p className="text-2xl sm:text-3xl font-extrabold text-emerald-700 mt-2">
-                      {kpis.revenue.daily.toFixed(2)} <span className="text-sm">ر.س</span>
+                      {kpis.revenue.daily.toFixed(2)} <span className="text-sm">ر.ي</span>
                     </p>
                     <p className="text-xs text-slate-500 mt-1">
-                      التقدير الشهري: {kpis.revenue.monthly.toFixed(0)} ر.س
+                      التقدير الشهري: {kpis.revenue.monthly.toFixed(0)} ر.ي
                     </p>
                   </div>
                   <div className="w-11 h-11 sm:w-14 sm:h-14 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
@@ -695,7 +695,7 @@ export default function App() {
                       >
                         {profiles.map((p) => (
                           <option key={p.id} value={p.id}>
-                            {p.display_name} ({p.speed_limit}) - التكلفة: {p.cost_price} ر.س | البيع: {p.price} ر.س
+                            {p.display_name} ({p.speed_limit}) - التكلفة: {p.cost_price} ر.ي | البيع: {p.price} ر.ي
                           </option>
                         ))}
                       </select>
@@ -869,7 +869,7 @@ export default function App() {
                           <td className="py-3 px-4 font-semibold">{b.profile_display_name}</td>
                           <td className="py-3 px-4">{b.quantity} كرت</td>
                           <td className="py-3 px-4">{b.reseller_name}</td>
-                          <td className="py-3 px-4 font-bold text-emerald-700">{b.total_cost} ر.س</td>
+                          <td className="py-3 px-4 font-bold text-emerald-700">{b.total_cost} ر.ي</td>
                           <td className="py-3 px-4 text-xs text-slate-500">
                             {new Date(b.created_at).toLocaleString('ar-SA')}
                           </td>
@@ -932,7 +932,7 @@ export default function App() {
                                   {brandSettings.networkName}
                                 </span>
                                 <span className="bg-slate-900 text-white font-bold px-1.5 py-0.2 rounded text-[9px]">
-                                  {printableBatch.batch.price} ر.س
+                                  {printableBatch.batch.price} ر.ي
                                 </span>
                               </div>
 
@@ -1036,7 +1036,7 @@ export default function App() {
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">سعر البيع (ر.س)</label>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">سعر البيع (ر.ي)</label>
                     <input
                       type="number"
                       step="0.5"
@@ -1166,8 +1166,8 @@ export default function App() {
                           </span>
                         </div>
                         <p className="text-xs text-slate-500 mt-1">
-                          سعر البيع: <strong>{p.price} ر.س</strong> | تكلفة الموزع:{' '}
-                          <strong>{p.cost_price} ر.س</strong> | السرعة:{' '}
+                          سعر البيع: <strong>{p.price} ر.ي</strong> | تكلفة الموزع:{' '}
+                          <strong>{p.cost_price} ر.ي</strong> | السرعة:{' '}
                           <strong className={p.speed_limit ? 'font-mono' : ''}>
                             {p.speed_limit || 'من المايكروتك (Queues)'}
                           </strong>
@@ -1439,8 +1439,8 @@ export default function App() {
                           </div>
                           <div className="text-xs text-slate-500 mt-1">
                             الرصيد الحالي:{' '}
-                            <strong className="text-emerald-700 text-sm">{r.balance} ر.س</strong> | الحد الائتماني المسموح:{' '}
-                            <strong>{r.credit_limit} ر.س</strong> | جوال: {r.phone || '-'}
+                            <strong className="text-emerald-700 text-sm">{r.balance} ر.ي</strong> | الحد الائتماني المسموح:{' '}
+                            <strong>{r.credit_limit} ر.ي</strong> | جوال: {r.phone || '-'}
                           </div>
                         </div>
 
@@ -1492,7 +1492,7 @@ export default function App() {
                             <span className="font-semibold text-slate-800">{t.description}</span>
                           </div>
                           <div className="font-mono text-slate-600">
-                            المبلغ: <strong>{t.amount} ر.س</strong> (الرصيد بعد: {t.balance_after} ر.س)
+                            المبلغ: <strong>{t.amount} ر.ي</strong> (الرصيد بعد: {t.balance_after} ر.ي)
                           </div>
                         </div>
                       ))}

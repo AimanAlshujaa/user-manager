@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomInt, randomUUID } from 'node:crypto';
-import { createDefaultTemplateLayout, DEFAULT_QR_URL_TEMPLATE } from './lib/MariaDBRadiusStore.mjs';
+import { createDefaultTemplateLayout, DEFAULT_QR_URL_TEMPLATE, resolveReportDateRange } from './lib/MariaDBRadiusStore.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UPLOADS_TEMPLATES_DIR = path.join(__dirname, 'uploads', 'templates');
@@ -53,11 +53,13 @@ class RadiusEngine {
     this.radgroupcheck = [];
     this.radacct = []; // Active sessions (acctstoptime === null)
     this.radacct_history = []; // Past & active sessions per card
+    this.radacct_archive = []; // Archived sessions after reset
     this.nas = [];
     this.profiles_meta = [];
     this.resellers = [];
     this.voucher_batches = [];
     this.voucher_cards = [];
+    this.voucher_cards_archive = [];
     this.voucher_templates = [];
     this.reseller_transactions = [];
     this.seed();
@@ -358,10 +360,10 @@ class RadiusEngine {
           acctterminatecause: 'Session-Timeout',
         });
       } else if (idx === 9) {
-        // Expired by DATA quota
+        // Expired by DATA quota BEFORE validity window ended (tests exclusive primary reason: DATA, not double-counted in VALIDITY)
         card.status = 'UNUSED';
-        card.first_used_at = new Date(Date.now() - 86400000).toISOString();
-        card.expires_at = new Date(Date.now() + 86400000 * 2).toISOString();
+        card.first_used_at = new Date(Date.now() - 86400000 * 5).toISOString();
+        card.expires_at = new Date(Date.now() - 86400000).toISOString();
         card.bound_mac = mac;
         card.last_ip = clientIp;
         card.last_mac = mac;
@@ -381,7 +383,7 @@ class RadiusEngine {
           modem_name: modem.name,
           nasportid: modem.name,
           acctstarttime: card.first_used_at,
-          acctstoptime: new Date(Date.now() - 7200000).toISOString(),
+          acctstoptime: new Date(Date.now() - 86400000 * 3).toISOString(),
           acctsessiontime: card.used_uptime_seconds,
           acctinputoctets: card.used_upload_bytes,
           acctoutputoctets: card.used_download_bytes,
@@ -696,14 +698,16 @@ class RadiusEngine {
     const quantity = Math.max(1, Math.min(2000, Number(dto.quantity || 40)));
     const unitCost = Number(profile.cost_price);
     const totalCost = Number((unitCost * quantity).toFixed(2));
+    const unitPrice = Number(profile.price || 0);
+    const totalPrice = Number((unitPrice * quantity).toFixed(2));
     const balanceBefore = reseller.balance;
 
     if (reseller.role !== 'SUPER_ADMIN') {
       if (totalCost > reseller.balance + reseller.credit_limit) {
         throw new Error(
-          `رصيد الموزع غير كافٍ. التكلفة المطلوبة: ${totalCost} ر.س، المتاح (شامل الائتمان): ${(
+          `رصيد الموزع غير كافٍ. التكلفة المطلوبة: ${totalCost} ر.ي، المتاح (شامل الائتمان): ${(
             reseller.balance + reseller.credit_limit
-          ).toFixed(2)} ر.س`
+          ).toFixed(2)} ر.ي`
         );
       }
     }
@@ -754,6 +758,8 @@ class RadiusEngine {
       charset_type: dto.charsetType || 'NUMERIC',
       unit_cost: unitCost,
       total_cost: totalCost,
+      unit_price: unitPrice,
+      total_price: totalPrice,
       notes: dto.notes || null,
       template_id: dto.templateId && Number(dto.templateId) > 0 ? Number(dto.templateId) : null,
       created_at: new Date().toISOString(),
@@ -845,6 +851,7 @@ class RadiusEngine {
     const sessions = this.radacct_history.filter((s) => s.username === card.username);
 
     let firstSessionStart = null;
+    let lastSessionStop = null;
     let totalTime = 0;
     let totalUp = 0;
     let totalDown = 0;
@@ -855,6 +862,10 @@ class RadiusEngine {
         totalDown += Number(s.acctoutputoctets || 0);
         if (s.acctstarttime && (!firstSessionStart || new Date(s.acctstarttime) < new Date(firstSessionStart))) {
           firstSessionStart = s.acctstarttime;
+        }
+        const stopRef = s.acctstoptime || s.acctupdatetime || s.acctstarttime;
+        if (stopRef && (!lastSessionStop || new Date(stopRef) > new Date(lastSessionStop))) {
+          lastSessionStop = stopRef;
         }
       }
     } else {
@@ -886,6 +897,28 @@ class RadiusEngine {
     const isActive = isOnline || sessions.length > 0 || Boolean(effectiveFirstUsedAt) || card.status === 'ACTIVE';
     const effectiveStatus = isDisabled ? 'DISABLED' : (isExpired ? 'EXPIRED' : (isActive ? 'ACTIVE' : 'UNUSED'));
 
+    let primaryExpiredReason = null;
+    if (effectiveStatus === 'EXPIRED') {
+      const expTs = effectiveExpiresAt ? new Date(effectiveExpiresAt).getTime() : NaN;
+      const lastStopTs = lastSessionStop ? new Date(lastSessionStop).getTime() : NaN;
+      const stoppedBeforeValidity =
+        !expiredByValidity || Number.isNaN(expTs) || Number.isNaN(lastStopTs) || lastStopTs <= expTs;
+
+      if (expiredByData && stoppedBeforeValidity) {
+        primaryExpiredReason = 'DATA';
+      } else if (expiredByTime && stoppedBeforeValidity) {
+        primaryExpiredReason = 'TIME';
+      } else if (expiredByValidity) {
+        primaryExpiredReason = 'VALIDITY';
+      } else if (expiredByData) {
+        primaryExpiredReason = 'DATA';
+      } else if (expiredByTime) {
+        primaryExpiredReason = 'TIME';
+      } else {
+        primaryExpiredReason = 'OTHER';
+      }
+    }
+
     return {
       status: effectiveStatus,
       is_online: isOnline,
@@ -898,6 +931,7 @@ class RadiusEngine {
       expired_by_time: expiredByTime,
       expired_by_validity: expiredByValidity,
       expired_by_data: expiredByData,
+      primary_expired_reason: primaryExpiredReason,
     };
   }
 
@@ -1116,6 +1150,10 @@ class RadiusEngine {
         card.used_upload_bytes = 0;
         card.used_download_bytes = 0;
         card.used_uptime_seconds = 0;
+        const closedToArchive = this.radacct_history.filter(
+          (s) => s.username === username && s.acctstoptime !== null
+        );
+        if (closedToArchive.length > 0) this.radacct_archive.push(...closedToArchive);
         this.radacct_history = this.radacct_history.filter(
           (s) => !(s.username === username && s.acctstoptime !== null)
         );
@@ -1130,6 +1168,8 @@ class RadiusEngine {
       }
 
       // FULL_RESET
+      const allToArchive = this.radacct_history.filter((s) => s.username === username);
+      if (allToArchive.length > 0) this.radacct_archive.push(...allToArchive);
       card.used_upload_bytes = 0;
       card.used_download_bytes = 0;
       card.used_uptime_seconds = 0;
@@ -1154,6 +1194,34 @@ class RadiusEngine {
     }
 
     if (action === 'delete') {
+      const live = this._computeLiveCardState(card);
+      const resellerObj = this.resellers.find((r) => r.id === card.reseller_id);
+      const batchObj = this.voucher_batches.find((b) => b.id === card.batch_id);
+      const profileObj = this.profiles_meta.find((p) => p.id === card.profile_id);
+      this.voucher_cards_archive.push({
+        id: this.nextId(),
+        original_card_id: card.id,
+        batch_id: card.batch_id,
+        batch_code: card.batch_code || batchObj?.batch_code || null,
+        reseller_id: card.reseller_id,
+        reseller_role: resellerObj?.role === 'SUPER_ADMIN' ? 'SUPER_ADMIN' : 'RESELLER',
+        profile_id: card.profile_id,
+        profile_name: card.profile_name || profileObj?.name || null,
+        profile_display_name: card.profile_display_name || profileObj?.display_name || null,
+        username: card.username,
+        serial_number: card.serial_number || null,
+        unit_price: Number(batchObj?.unit_price ?? card.price ?? profileObj?.price ?? 0),
+        unit_cost: Number(batchObj?.unit_cost ?? profileObj?.cost_price ?? 0),
+        final_status: live.status,
+        primary_expired_reason: live.primary_expired_reason || null,
+        first_used_at: live.first_used_at || null,
+        expires_at: live.expires_at || null,
+        used_uptime_seconds: Number(live.used_uptime_seconds || 0),
+        used_upload_bytes: Number(live.used_upload_bytes || 0),
+        used_download_bytes: Number(live.used_download_bytes || 0),
+        card_created_at: card.created_at || null,
+        archived_at: new Date().toISOString(),
+      });
       const sessIdx = this.radacct.findIndex((s) => s.username === username);
       if (sessIdx !== -1) this.radacct.splice(sessIdx, 1);
       this.radcheck = this.radcheck.filter((r) => r.username !== username);
@@ -1190,12 +1258,8 @@ class RadiusEngine {
 
     const expReason = String(filters.expiredReason || 'ALL').toUpperCase();
     if (includeStatus && (filters.status === 'EXPIRED' || expReason !== 'ALL')) {
-      if (expReason === 'TIME') {
-        list = list.filter((c) => c.status === 'EXPIRED' && c.expired_by_time);
-      } else if (expReason === 'VALIDITY') {
-        list = list.filter((c) => c.status === 'EXPIRED' && c.expired_by_validity);
-      } else if (expReason === 'DATA') {
-        list = list.filter((c) => c.status === 'EXPIRED' && c.expired_by_data);
+      if (['TIME', 'VALIDITY', 'DATA', 'OTHER'].includes(expReason)) {
+        list = list.filter((c) => c.status === 'EXPIRED' && c.primary_expired_reason === expReason);
       }
     }
 
@@ -1232,16 +1296,17 @@ class RadiusEngine {
 
     const baseList = this._filterCardsList(actor, filters, { includeStatus: false });
     const statusCounts = { ALL: baseList.length, UNUSED: 0, ACTIVE: 0, EXPIRED: 0, DISABLED: 0 };
-    const expiredReasonCounts = { ALL: 0, TIME: 0, VALIDITY: 0, DATA: 0 };
+    const expiredReasonCounts = { ALL: 0, TIME: 0, VALIDITY: 0, DATA: 0, OTHER: 0 };
     for (const c of baseList) {
       if (Object.prototype.hasOwnProperty.call(statusCounts, c.status)) {
         statusCounts[c.status] += 1;
       }
       if (c.status === 'EXPIRED') {
         expiredReasonCounts.ALL += 1;
-        if (c.expired_by_time) expiredReasonCounts.TIME += 1;
-        if (c.expired_by_validity) expiredReasonCounts.VALIDITY += 1;
-        if (c.expired_by_data) expiredReasonCounts.DATA += 1;
+        const reasonKey = c.primary_expired_reason && Object.prototype.hasOwnProperty.call(expiredReasonCounts, c.primary_expired_reason)
+          ? c.primary_expired_reason
+          : 'OTHER';
+        expiredReasonCounts[reasonKey] += 1;
       }
     }
 
@@ -1418,6 +1483,516 @@ class RadiusEngine {
       created_at: c.created_at,
     }));
     return { cards };
+  }
+
+  getReportsSummary(actor, filters = {}) {
+    const isSuper = actor.role === 'SUPER_ADMIN';
+    const range = resolveReportDateRange(filters);
+    const mode = String(filters.mode || 'activated').toLowerCase() === 'batches' ? 'batches' : 'activated';
+    const profileId = filters.profileId && filters.profileId !== 'ALL' ? Number(filters.profileId) : null;
+    const resellerId = !isSuper
+      ? Number(actor.id)
+      : (filters.resellerId && filters.resellerId !== 'ALL' ? Number(filters.resellerId) : null);
+    const nasIp = filters.nasIp && filters.nasIp !== 'ALL' ? String(filters.nasIp).trim() : null;
+
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const toLocalDayKey = (val) => {
+      if (!val) return '';
+      const d = new Date(val);
+      if (Number.isNaN(d.getTime())) return '';
+      return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    };
+
+    const inCurrentRange = (val) => {
+      const dk = toLocalDayKey(val);
+      return dk >= range.dateFrom && dk <= range.dateTo;
+    };
+    const inPrevRange = (val) => {
+      const dk = toLocalDayKey(val);
+      return dk >= range.prevDateFrom && dk <= range.prevDateTo;
+    };
+
+    const nasNameMap = new Map(this.nas.map((n) => [String(n.nasname), n.shortname || n.nasname]));
+    const batchById = new Map(this.voucher_batches.map((b) => [Number(b.id), b]));
+    const profileById = new Map(this.profiles_meta.map((p) => [Number(p.id), p]));
+    const resellerById = new Map(this.resellers.map((r) => [Number(r.id), r]));
+
+    // Build combined live + archived cards lookup
+    const liveCards = this.voucher_cards.map((c) => {
+      const live = this._computeLiveCardState(c);
+      const b = batchById.get(Number(c.batch_id));
+      const p = profileById.get(Number(c.profile_id));
+      const r = resellerById.get(Number(c.reseller_id));
+      return {
+        username: c.username,
+        reseller_id: Number(c.reseller_id),
+        reseller_role: r?.role === 'SUPER_ADMIN' ? 'SUPER_ADMIN' : 'RESELLER',
+        reseller_name: r?.name || c.reseller_name || '-',
+        profile_id: Number(c.profile_id),
+        profile_name: c.profile_name || p?.name || '-',
+        profile_display_name: c.profile_display_name || p?.display_name || '-',
+        batch_code: c.batch_code || b?.batch_code || '-',
+        unit_price: Number(b?.unit_price ?? c.price ?? p?.price ?? 0),
+        unit_cost: Number(b?.unit_cost ?? p?.cost_price ?? 0),
+        status: live.status,
+        primary_expired_reason: live.primary_expired_reason,
+        first_used_at: live.first_used_at,
+        used_total_bytes: live.used_total_bytes,
+        used_uptime_seconds: live.used_uptime_seconds,
+      };
+    });
+    const liveNames = new Set(liveCards.map((c) => c.username));
+    const archCards = this.voucher_cards_archive
+      .filter((a) => !liveNames.has(a.username))
+      .map((a) => {
+        const r = resellerById.get(Number(a.reseller_id));
+        return {
+          username: a.username,
+          reseller_id: Number(a.reseller_id),
+          reseller_role: a.reseller_role === 'SUPER_ADMIN' ? 'SUPER_ADMIN' : 'RESELLER',
+          reseller_name: r?.name || '-',
+          profile_id: Number(a.profile_id),
+          profile_name: a.profile_name || '-',
+          profile_display_name: a.profile_display_name || a.profile_name || '-',
+          batch_code: a.batch_code || '-',
+          unit_price: Number(a.unit_price || 0),
+          unit_cost: Number(a.unit_cost || 0),
+          status: a.final_status || 'EXPIRED',
+          primary_expired_reason: a.primary_expired_reason || null,
+          first_used_at: a.first_used_at,
+          used_total_bytes: Number(a.used_upload_bytes || 0) + Number(a.used_download_bytes || 0),
+          used_uptime_seconds: Number(a.used_uptime_seconds || 0),
+        };
+      });
+
+    const allCardsByUser = new Map();
+    for (const c of [...liveCards, ...archCards]) {
+      allCardsByUser.set(c.username, c);
+    }
+
+    // 1. Sessions & Data Consumption in Period
+    const allSessions = [...this.radacct_history, ...this.radacct_archive];
+    let totalUploadBytes = 0;
+    let totalDownloadBytes = 0;
+    let totalSessions = 0;
+    let totalSessionSeconds = 0;
+    const uniqueSessionUsers = new Set();
+    const dayConsumptionMap = new Map();
+    const nasMap = new Map();
+    const userSessionBytesMap = new Map();
+
+    for (const s of allSessions) {
+      const startDk = toLocalDayKey(s.acctstarttime);
+      const stopDk = toLocalDayKey(s.acctstoptime);
+      const overlaps =
+        (startDk >= range.dateFrom && startDk <= range.dateTo) ||
+        (stopDk && stopDk >= range.dateFrom && stopDk <= range.dateTo) ||
+        (s.acctstoptime === null && range.includesToday && startDk <= range.dateTo);
+      if (!overlaps) continue;
+      if (nasIp && String(s.nasipaddress) !== nasIp) continue;
+
+      const meta = allCardsByUser.get(s.username);
+      if (resellerId && (!meta || meta.reseller_id !== resellerId)) continue;
+      if (profileId && (!meta || meta.profile_id !== profileId)) continue;
+
+      const up = Number(s.acctinputoctets || 0);
+      const down = Number(s.acctoutputoctets || 0);
+      const tot = up + down;
+      const secs = Number(s.acctsessiontime || 0);
+      const dk = stopDk || startDk;
+      const nIp = String(s.nasipaddress || 'غير معروف');
+
+      totalUploadBytes += up;
+      totalDownloadBytes += down;
+      totalSessions += 1;
+      totalSessionSeconds += secs;
+      if (s.username) {
+        uniqueSessionUsers.add(s.username);
+        userSessionBytesMap.set(s.username, (userSessionBytesMap.get(s.username) || 0) + tot);
+      }
+
+      if (dk) {
+        const curDay = dayConsumptionMap.get(dk) || { upload: 0, download: 0, total: 0, sessions: 0 };
+        curDay.upload += up;
+        curDay.download += down;
+        curDay.total += tot;
+        curDay.sessions += 1;
+        dayConsumptionMap.set(dk, curDay);
+      }
+
+      const curNas = nasMap.get(nIp) || {
+        nas_ip: nIp,
+        nas_name: nasNameMap.get(nIp) || nIp,
+        sessions_count: 0,
+        users: new Set(),
+        upload_bytes: 0,
+        download_bytes: 0,
+        total_bytes: 0,
+      };
+      curNas.sessions_count += 1;
+      if (s.username) curNas.users.add(s.username);
+      curNas.upload_bytes += up;
+      curNas.download_bytes += down;
+      curNas.total_bytes += tot;
+      nasMap.set(nIp, curNas);
+    }
+
+    const totalBytes = totalUploadBytes + totalDownloadBytes;
+    const nasUserFilterSet = nasIp ? uniqueSessionUsers : null;
+
+    // 2. Filtered cards & batches
+    const filteredCards = [...liveCards, ...archCards].filter((c) => {
+      if (resellerId && c.reseller_id !== resellerId) return false;
+      if (profileId && c.profile_id !== profileId) return false;
+      return true;
+    });
+    const activatedInRange = filteredCards.filter((c) => {
+      if (!c.first_used_at) return false;
+      if (nasUserFilterSet && !nasUserFilterSet.has(c.username)) return false;
+      return inCurrentRange(c.first_used_at);
+    });
+    const activatedInPrev = filteredCards.filter((c) => {
+      if (!c.first_used_at) return false;
+      if (nasUserFilterSet && !nasUserFilterSet.has(c.username)) return false;
+      return inPrevRange(c.first_used_at);
+    });
+
+    const filteredBatches = this.voucher_batches.filter((b) => {
+      if (resellerId && Number(b.reseller_id) !== resellerId) return false;
+      if (profileId && Number(b.profile_id) !== profileId) return false;
+      return true;
+    });
+    const batchesInRange = filteredBatches.filter((b) => inCurrentRange(b.created_at));
+    const batchesInPrev = filteredBatches.filter((b) => inPrevRange(b.created_at));
+
+    // 3. Deposits
+    const depositByReseller = new Map();
+    let depositsTotal = 0;
+    for (const tx of this.reseller_transactions) {
+      if (tx.type !== 'DEPOSIT') continue;
+      if (resellerId && Number(tx.reseller_id) !== resellerId) continue;
+      if (!inCurrentRange(tx.created_at)) continue;
+      const amt = Number(tx.amount || 0);
+      depositsTotal += amt;
+      depositByReseller.set(Number(tx.reseller_id), (depositByReseller.get(Number(tx.reseller_id)) || 0) + amt);
+    }
+
+    // 4. KPIs & Breakdowns
+    let cardsCount = 0;
+    let retailSales = 0;
+    let wholesaleTotal = 0;
+    let adminRevenue = 0;
+    let resellerMargin = 0;
+    let prevCardsCount = 0;
+    let prevRetailSales = 0;
+    let prevAdminRevenue = 0;
+    let activeCardsCount = 0;
+    let expiredCardsCount = 0;
+    const expiryMix = { DATA: 0, VALIDITY: 0, TIME: 0, OTHER: 0 };
+
+    const profileMap = new Map();
+    const daySalesMap = new Map();
+
+    const addProfileRow = (pid, pName, pDisplay, uPrice, uCost) => {
+      let entry = profileMap.get(pid);
+      if (!entry) {
+        entry = {
+          profile_id: pid,
+          profile_name: pName,
+          profile_display_name: pDisplay,
+          cards_count: 0,
+          unit_price: uPrice,
+          unit_cost: uCost,
+          retail_sales: 0,
+          wholesale_total: 0,
+          admin_revenue: 0,
+          reseller_margin: 0,
+          total_bytes: 0,
+          active_count: 0,
+          expired_count: 0,
+          expired_by_data: 0,
+          expired_by_validity: 0,
+          expired_by_time: 0,
+        };
+        profileMap.set(pid, entry);
+      }
+      return entry;
+    };
+
+    if (mode === 'activated') {
+      for (const c of activatedInRange) {
+        const isSuperCard = c.reseller_role === 'SUPER_ADMIN';
+        const rSales = c.unit_price;
+        const wTotal = c.unit_cost;
+        const aRev = isSuperCard ? c.unit_price : c.unit_cost;
+        const rMargin = isSuperCard ? 0 : Math.max(0, c.unit_price - c.unit_cost);
+        const cardBytes = userSessionBytesMap.has(c.username)
+          ? userSessionBytesMap.get(c.username)
+          : c.used_total_bytes;
+
+        cardsCount += 1;
+        retailSales += rSales;
+        wholesaleTotal += wTotal;
+        adminRevenue += aRev;
+        resellerMargin += rMargin;
+        if (c.status === 'ACTIVE') activeCardsCount += 1;
+        if (c.status === 'EXPIRED') {
+          expiredCardsCount += 1;
+          const rk = c.primary_expired_reason || 'OTHER';
+          if (Object.prototype.hasOwnProperty.call(expiryMix, rk)) expiryMix[rk] += 1;
+        }
+
+        const pEntry = addProfileRow(c.profile_id, c.profile_name, c.profile_display_name, c.unit_price, c.unit_cost);
+        pEntry.cards_count += 1;
+        pEntry.retail_sales += rSales;
+        pEntry.wholesale_total += wTotal;
+        pEntry.admin_revenue += aRev;
+        pEntry.reseller_margin += rMargin;
+        pEntry.total_bytes += Number(cardBytes || 0);
+        if (c.status === 'ACTIVE') pEntry.active_count += 1;
+        if (c.status === 'EXPIRED') {
+          pEntry.expired_count += 1;
+          if (c.primary_expired_reason === 'DATA') pEntry.expired_by_data += 1;
+          else if (c.primary_expired_reason === 'VALIDITY') pEntry.expired_by_validity += 1;
+          else if (c.primary_expired_reason === 'TIME') pEntry.expired_by_time += 1;
+        }
+
+        const dk = toLocalDayKey(c.first_used_at);
+        if (dk) {
+          const dEntry = daySalesMap.get(dk) || { cards_count: 0, retail_sales: 0, admin_revenue: 0, reseller_margin: 0 };
+          dEntry.cards_count += 1;
+          dEntry.retail_sales += rSales;
+          dEntry.admin_revenue += aRev;
+          dEntry.reseller_margin += rMargin;
+          daySalesMap.set(dk, dEntry);
+        }
+      }
+
+      for (const c of activatedInPrev) {
+        const isSuperCard = c.reseller_role === 'SUPER_ADMIN';
+        prevCardsCount += 1;
+        prevRetailSales += c.unit_price;
+        prevAdminRevenue += isSuperCard ? c.unit_price : c.unit_cost;
+      }
+    } else {
+      for (const b of batchesInRange) {
+        const p = profileById.get(Number(b.profile_id));
+        const r = resellerById.get(Number(b.reseller_id));
+        const qty = Number(b.quantity || 0);
+        const uPrice = Number(b.unit_price ?? b.price ?? p?.price ?? 0);
+        const uCost = Number(b.unit_cost ?? p?.cost_price ?? 0);
+        const rSales = Number(b.total_price ?? (uPrice * qty));
+        const wTotal = Number(b.total_cost ?? (uCost * qty));
+        const isSuperBatch = r?.role === 'SUPER_ADMIN';
+        const aRev = isSuperBatch ? rSales : wTotal;
+        const rMargin = isSuperBatch ? 0 : Math.max(0, rSales - wTotal);
+
+        cardsCount += qty;
+        retailSales += rSales;
+        wholesaleTotal += wTotal;
+        adminRevenue += aRev;
+        resellerMargin += rMargin;
+
+        const pEntry = addProfileRow(Number(b.profile_id), p?.name || '-', b.profile_display_name || p?.display_name || '-', uPrice, uCost);
+        pEntry.cards_count += qty;
+        pEntry.retail_sales += rSales;
+        pEntry.wholesale_total += wTotal;
+        pEntry.admin_revenue += aRev;
+        pEntry.reseller_margin += rMargin;
+
+        const dk = toLocalDayKey(b.created_at);
+        if (dk) {
+          const dEntry = daySalesMap.get(dk) || { cards_count: 0, retail_sales: 0, admin_revenue: 0, reseller_margin: 0 };
+          dEntry.cards_count += qty;
+          dEntry.retail_sales += rSales;
+          dEntry.admin_revenue += aRev;
+          dEntry.reseller_margin += rMargin;
+          daySalesMap.set(dk, dEntry);
+        }
+      }
+
+      for (const b of batchesInPrev) {
+        const p = profileById.get(Number(b.profile_id));
+        const r = resellerById.get(Number(b.reseller_id));
+        const qty = Number(b.quantity || 0);
+        const uPrice = Number(b.unit_price ?? b.price ?? p?.price ?? 0);
+        const rSales = Number(b.total_price ?? (uPrice * qty));
+        const wTotal = Number(b.total_cost || 0);
+        const isSuperBatch = r?.role === 'SUPER_ADMIN';
+        prevCardsCount += qty;
+        prevRetailSales += rSales;
+        prevAdminRevenue += isSuperBatch ? rSales : wTotal;
+      }
+
+      for (const c of activatedInRange) {
+        if (c.status === 'ACTIVE') activeCardsCount += 1;
+        if (c.status === 'EXPIRED') {
+          expiredCardsCount += 1;
+          const rk = c.primary_expired_reason || 'OTHER';
+          if (Object.prototype.hasOwnProperty.call(expiryMix, rk)) expiryMix[rk] += 1;
+        }
+      }
+    }
+
+    const byProfile = Array.from(profileMap.values())
+      .map((p) => ({
+        ...p,
+        share_pct: cardsCount > 0 ? Number(((p.cards_count / cardsCount) * 100).toFixed(1)) : 0,
+        retail_sales: Number(p.retail_sales.toFixed(2)),
+        wholesale_total: Number(p.wholesale_total.toFixed(2)),
+        admin_revenue: Number(p.admin_revenue.toFixed(2)),
+        reseller_margin: Number(p.reseller_margin.toFixed(2)),
+        avg_bytes_per_card: p.cards_count > 0 ? Math.round(p.total_bytes / p.cards_count) : 0,
+      }))
+      .sort((a, b) => b.retail_sales - a.retail_sales || b.cards_count - a.cards_count);
+
+    const byDay = [];
+    const fromParts = range.dateFrom.split('-').map(Number);
+    const toParts = range.dateTo.split('-').map(Number);
+    const curDayCursor = new Date(fromParts[0], fromParts[1] - 1, fromParts[2]);
+    const endDayCursor = new Date(toParts[0], toParts[1] - 1, toParts[2]);
+    let safety = 0;
+    while (curDayCursor <= endDayCursor && safety < 366) {
+      safety++;
+      const dk = `${curDayCursor.getFullYear()}-${pad2(curDayCursor.getMonth() + 1)}-${pad2(curDayCursor.getDate())}`;
+      const sDay = daySalesMap.get(dk) || { cards_count: 0, retail_sales: 0, admin_revenue: 0, reseller_margin: 0 };
+      const cDay = dayConsumptionMap.get(dk) || { upload: 0, download: 0, total: 0, sessions: 0 };
+      byDay.push({
+        date: dk,
+        cards_count: sDay.cards_count,
+        retail_sales: Number(sDay.retail_sales.toFixed(2)),
+        admin_revenue: Number(sDay.admin_revenue.toFixed(2)),
+        reseller_margin: Number(sDay.reseller_margin.toFixed(2)),
+        upload_bytes: cDay.upload,
+        download_bytes: cDay.download,
+        total_bytes: cDay.total,
+        sessions_count: cDay.sessions,
+      });
+      curDayCursor.setDate(curDayCursor.getDate() + 1);
+    }
+
+    let byReseller = [];
+    if (isSuper) {
+      const unusedByRes = new Map();
+      for (const c of liveCards) {
+        if (profileId && c.profile_id !== profileId) continue;
+        if (c.status === 'UNUSED') {
+          unusedByRes.set(c.reseller_id, (unusedByRes.get(c.reseller_id) || 0) + 1);
+        }
+      }
+      const genByRes = new Map();
+      for (const b of batchesInRange) {
+        const rid = Number(b.reseller_id);
+        genByRes.set(rid, (genByRes.get(rid) || 0) + Number(b.quantity || 0));
+      }
+      const actStatsByRes = new Map();
+      for (const c of activatedInRange) {
+        const rid = Number(c.reseller_id);
+        const cur = actStatsByRes.get(rid) || { activated: 0, retail: 0, wholesale: 0, margin: 0 };
+        cur.activated += 1;
+        cur.retail += c.unit_price;
+        cur.wholesale += c.unit_cost;
+        cur.margin += c.reseller_role === 'SUPER_ADMIN' ? 0 : Math.max(0, c.unit_price - c.unit_cost);
+        actStatsByRes.set(rid, cur);
+      }
+      byReseller = this.resellers
+        .filter((r) => !resellerId || Number(r.id) === resellerId)
+        .map((r) => {
+          const rid = Number(r.id);
+          const act = actStatsByRes.get(rid) || { activated: 0, retail: 0, wholesale: 0, margin: 0 };
+          return {
+            reseller_id: rid,
+            name: r.name,
+            username: r.username,
+            role: r.role,
+            generated_cards: genByRes.get(rid) || 0,
+            activated_cards: act.activated,
+            unused_inventory: unusedByRes.get(rid) || 0,
+            retail_sales: Number(act.retail.toFixed(2)),
+            wholesale_total: Number(act.wholesale.toFixed(2)),
+            reseller_margin: Number(act.margin.toFixed(2)),
+            deposits: Number((depositByReseller.get(rid) || 0).toFixed(2)),
+            balance: Number(r.balance || 0),
+          };
+        });
+    }
+
+    const byNas = Array.from(nasMap.values())
+      .map((n) => ({
+        nas_ip: n.nas_ip,
+        nas_name: n.nas_name,
+        sessions_count: n.sessions_count,
+        unique_users: n.users.size,
+        upload_bytes: n.upload_bytes,
+        download_bytes: n.download_bytes,
+        total_bytes: n.total_bytes,
+      }))
+      .sort((a, b) => b.total_bytes - a.total_bytes);
+
+    const recentActivatedCards = activatedInRange
+      .slice()
+      .sort((a, b) => new Date(b.first_used_at).getTime() - new Date(a.first_used_at).getTime())
+      .slice(0, 50)
+      .map((c) => ({
+        username: c.username,
+        profile_display_name: c.profile_display_name,
+        reseller_name: c.reseller_name,
+        unit_price: c.unit_price,
+        unit_cost: c.unit_cost,
+        status: c.status,
+        primary_expired_reason: c.primary_expired_reason,
+        first_used_at: c.first_used_at,
+        used_total_bytes: userSessionBytesMap.has(c.username) ? userSessionBytesMap.get(c.username) : c.used_total_bytes,
+      }));
+
+    const calcGrowthPct = (cur, prev) => {
+      if (prev <= 0) return cur > 0 ? 100 : 0;
+      return Number((((cur - prev) / prev) * 100).toFixed(1));
+    };
+
+    return {
+      period: {
+        preset: range.preset,
+        dateFrom: range.dateFrom,
+        dateTo: range.dateTo,
+        prevDateFrom: range.prevDateFrom,
+        prevDateTo: range.prevDateTo,
+        spanDays: range.spanDays,
+      },
+      mode,
+      actorRole: actor.role,
+      kpis: {
+        cardsCount,
+        activeCardsCount,
+        expiredCardsCount,
+        retailSales: Number(retailSales.toFixed(2)),
+        wholesaleTotal: Number(wholesaleTotal.toFixed(2)),
+        adminRevenue: Number(adminRevenue.toFixed(2)),
+        resellerMargin: Number(resellerMargin.toFixed(2)),
+        resellerProfit: Number(Math.max(0, retailSales - wholesaleTotal).toFixed(2)),
+        depositsTotal: Number(depositsTotal.toFixed(2)),
+        avgCardPrice: cardsCount > 0 ? Number((retailSales / cardsCount).toFixed(2)) : 0,
+        totalBytes,
+        uploadBytes: totalUploadBytes,
+        downloadBytes: totalDownloadBytes,
+        totalSessions,
+        uniqueUsersCount: uniqueSessionUsers.size,
+        totalSessionSeconds,
+        avgBytesPerCard: cardsCount > 0 ? Math.round(totalBytes / cardsCount) : 0,
+        salesGrowthPct: calcGrowthPct(retailSales, prevRetailSales),
+        revenueGrowthPct: calcGrowthPct(adminRevenue, prevAdminRevenue),
+        cardsGrowthPct: calcGrowthPct(cardsCount, prevCardsCount),
+        prevRetailSales: Number(prevRetailSales.toFixed(2)),
+        prevCardsCount,
+        expiryMix,
+      },
+      byProfile,
+      byDay,
+      byReseller,
+      byNas,
+      recentActivatedCards,
+      availableNas: this.nas.map((n) => ({ nasname: n.nasname, shortname: n.shortname || n.nasname })),
+    };
   }
 
   _enrichTemplate(tpl) {
@@ -3107,9 +3682,15 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       }
       body.calibration-print-mode .a4-sheet:not(:first-of-type) { display: none !important; }
       body.calibration-print-mode .tpl-card-cell:not(:first-child) { display: none !important; }
+      body.report-print-mode section:not(#tab-reports) { display: none !important; }
+      body.report-print-mode #tab-reports { display: block !important; }
+      body.report-print-mode .report-print-header { display: block !important; margin-bottom: 14px; padding-bottom: 10px; border-bottom: 2px solid #0f172a; }
+      body.report-print-mode .card { box-shadow: none !important; break-inside: avoid; border: 1px solid #cbd5e1 !important; }
+      body.report-print-mode .kpi-grid-5 { grid-template-columns: repeat(5, 1fr) !important; gap: 8px !important; }
       .voucher-grid-40 { grid-template-columns: repeat(4, 1fr) !important; }
       .voucher-grid-30 { grid-template-columns: repeat(3, 1fr) !important; }
     }
+    .report-print-header { display: none; }
   </style>
 </head>
 <body>
@@ -3130,6 +3711,9 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     <nav class="nav">
       <button class="nav-btn active" onclick="switchTab('dashboard')" id="nav-dashboard">
         <span>📊 لوحة القيادة والإحصائيات</span>
+      </button>
+      <button class="nav-btn" onclick="switchTab('reports')" id="nav-reports">
+        <span>📈 التقارير والمبيعات</span>
       </button>
       <button class="nav-btn" onclick="switchTab('cards')" id="nav-cards">
         <span>🗂️ الكروت والمستخدمين</span>
@@ -3158,7 +3742,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       <select id="actor-select" onchange="changeActor(this.value)"></select>
       <div class="rbac-balance">
         <span style="color:#94a3b8">الرصيد المتاح:</span>
-        <strong style="color:#34d399" id="actor-balance">0 ر.س</strong>
+        <strong style="color:#34d399" id="actor-balance">0 ر.ي</strong>
       </div>
     </div>
   </aside>
@@ -3231,6 +3815,219 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
             <button class="btn btn-primary btn-xs" onclick="switchTab('vouchers')">+ توليد دفعة جديدة</button>
           </div>
           <div id="recent-batches-list" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap:12px;"></div>
+        </div>
+      </section>
+
+      <!-- ================================================================= -->
+      <!-- TAB 1B: REPORTS, SALES, PROFITS & CONSUMPTION ANALYTICS           -->
+      <!-- ================================================================= -->
+      <section id="tab-reports" style="display:none;">
+        <div class="report-print-header">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+            <div>
+              <h2 style="font-size:18px; font-weight:800; color:#0f172a;">تقرير المبيعات والأرباح واستهلاك الرصيد — RadiusPro ISP</h2>
+              <div id="rep-print-meta" style="font-size:12px; color:#475569; margin-top:4px;"></div>
+            </div>
+            <div style="font-size:11px; color:#64748b;" id="rep-print-time"></div>
+          </div>
+        </div>
+
+        <div class="card no-print">
+          <div class="card-title" style="margin-bottom:12px;">
+            <span>📈 فلاتر التقارير المالية واستهلاك الرصيد</span>
+            <div style="display:flex; flex-wrap:wrap; gap:8px;">
+              <button type="button" class="btn btn-light btn-xs" onclick="loadReports()">🔄 تحديث التقرير</button>
+              <button type="button" class="btn btn-emerald btn-xs" onclick="exportReportCsv()">📥 تصدير CSV (Excel)</button>
+              <button type="button" class="btn btn-primary btn-xs" onclick="printReport()">🖨️ طباعة A4</button>
+            </div>
+          </div>
+
+          <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:12px;">
+            <span style="font-size:12px; font-weight:800; color:#475569;">الفترة:</span>
+            <div class="filter-pills" id="rep-preset-pills">
+              <button type="button" class="pill-btn active" data-preset="today" onclick="setReportPreset('today')">اليوم</button>
+              <button type="button" class="pill-btn" data-preset="yesterday" onclick="setReportPreset('yesterday')">أمس</button>
+              <button type="button" class="pill-btn" data-preset="last7" onclick="setReportPreset('last7')">آخر 7 أيام</button>
+              <button type="button" class="pill-btn" data-preset="this_month" onclick="setReportPreset('this_month')">هذا الشهر</button>
+              <button type="button" class="pill-btn" data-preset="last_month" onclick="setReportPreset('last_month')">الشهر الماضي</button>
+              <button type="button" class="pill-btn" data-preset="custom" onclick="setReportPreset('custom')">مخصص</button>
+            </div>
+
+            <span style="font-size:12px; font-weight:800; color:#475569; margin-right:8px;">مصدر المبيعات:</span>
+            <div class="filter-pills" id="rep-mode-pills">
+              <button type="button" class="pill-btn active" data-mode="activated" onclick="setReportMode('activated')">⚡ المبيعات الفعلية (تفعيل الكروت)</button>
+              <button type="button" class="pill-btn" data-mode="batches" onclick="setReportMode('batches')">📦 إصدار الدفعات (الجملة)</button>
+            </div>
+          </div>
+
+          <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 165px), 1fr)); gap:10px; align-items:end;">
+            <div>
+              <label style="display:block; font-size:11px; font-weight:700; color:#475569; margin-bottom:4px;">من تاريخ</label>
+              <input type="date" id="rep-date-from" class="filter-select" style="width:100%;" onchange="onReportCustomDateChange()" />
+            </div>
+            <div>
+              <label style="display:block; font-size:11px; font-weight:700; color:#475569; margin-bottom:4px;">إلى تاريخ</label>
+              <input type="date" id="rep-date-to" class="filter-select" style="width:100%;" onchange="onReportCustomDateChange()" />
+            </div>
+            <div>
+              <label style="display:block; font-size:11px; font-weight:700; color:#475569; margin-bottom:4px;">الباقة (نوع الكرت)</label>
+              <select id="rep-profile" class="filter-select" style="width:100%;" onchange="loadReports()">
+                <option value="ALL">جميع الباقات</option>
+              </select>
+            </div>
+            <div id="rep-reseller-wrap">
+              <label style="display:block; font-size:11px; font-weight:700; color:#475569; margin-bottom:4px;">الموزع</label>
+              <select id="rep-reseller" class="filter-select" style="width:100%;" onchange="loadReports()">
+                <option value="ALL">جميع الموزعين</option>
+              </select>
+            </div>
+            <div>
+              <label style="display:block; font-size:11px; font-weight:700; color:#475569; margin-bottom:4px;">الراوتر (NAS)</label>
+              <select id="rep-nas" class="filter-select" style="width:100%;" onchange="loadReports()">
+                <option value="ALL">جميع الراوترات</option>
+              </select>
+            </div>
+            <div>
+              <label style="display:block; font-size:11px; font-weight:700; color:#475569; margin-bottom:4px;">مصاريف الفترة (اختياري ر.ي)</label>
+              <input type="number" id="rep-expenses" class="filter-select" style="width:100%;" min="0" step="100" value="0" placeholder="0" oninput="renderReports()" />
+            </div>
+          </div>
+        </div>
+
+        <div class="kpi-grid-5" id="reports-kpi-cards"></div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-title">
+              <span>📊 المبيعات والاستهلاك اليومي خلال الفترة</span>
+              <span class="tag tag-indigo" id="rep-period-badge">-</span>
+            </div>
+            <div class="chart-scroll">
+              <div class="chart-bars" id="rep-daily-chart"></div>
+            </div>
+            <div class="chart-legend">
+              <div>
+                <span style="margin-left:16px;">🟩 المبيعات اليومية (ر.ي)</span>
+                <span>🟦 الاستهلاك (GB)</span>
+              </div>
+              <span id="rep-chart-peak" style="font-weight:700; color:#4f46e5;">-</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">
+              <span>🎟️ توزيع المبيعات والأرباح حسب نوع الكرت (الباقة)</span>
+              <span class="tag tag-emerald" id="rep-profiles-total-tag">0 باقة</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>الباقة / النوع</th>
+                    <th>العدد</th>
+                    <th>النسبة</th>
+                    <th>المبيعات</th>
+                    <th>الربح / الإدارة</th>
+                    <th>الاستهلاك</th>
+                    <th>كفاءة الانتهاء</th>
+                  </tr>
+                </thead>
+                <tbody id="rep-by-profile-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>📅 التفصيل اليومي (المبيعات والأرباح والاستهلاك يوم بيوم)</span>
+            <span class="tag tag-amber" id="rep-days-count-tag">0 يوم</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>التاريخ</th>
+                  <th>عدد الكروت</th>
+                  <th>إجمالي المبيعات</th>
+                  <th>الربح / دخل الإدارة</th>
+                  <th>الاستهلاك الكلي</th>
+                  <th>التحميل ↓</th>
+                  <th>الرفع ↑</th>
+                  <th>الجلسات</th>
+                </tr>
+              </thead>
+              <tbody id="rep-by-day-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" id="rep-by-reseller-card">
+          <div class="card-title">
+            <span>👥 أداء الموزعين والمخزون والتحصيل خلال الفترة</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>الموزع / نقطة البيع</th>
+                  <th>مولّدة</th>
+                  <th>مفعّلة</th>
+                  <th>مخزون متاح</th>
+                  <th>المبيعات (بيع)</th>
+                  <th>الجملة (تكلفة)</th>
+                  <th>ربح الموزع</th>
+                  <th>الإيداعات</th>
+                  <th>الرصيد الحالي</th>
+                </tr>
+              </thead>
+              <tbody id="rep-by-reseller-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-title">
+              <span>📡 استهلاك الراوترات (NAS Routers)</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>الراوتر (NAS)</th>
+                    <th>الجلسات</th>
+                    <th>المشتركين</th>
+                    <th>التحميل ↓</th>
+                    <th>الرفع ↑</th>
+                    <th>الإجمالي</th>
+                  </tr>
+                </thead>
+                <tbody id="rep-by-nas-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">
+              <span>🕒 أحدث الكروت المفعّلة في الفترة (أعلى 50)</span>
+            </div>
+            <div class="table-wrap" style="max-height:360px; overflow-y:auto;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>الكرت</th>
+                    <th>الباقة</th>
+                    <th>السعر</th>
+                    <th>الاستهلاك</th>
+                    <th>الحالة</th>
+                    <th>وقت التفعيل</th>
+                  </tr>
+                </thead>
+                <tbody id="rep-recent-cards-tbody"></tbody>
+              </table>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -3308,6 +4105,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
               <button type="button" class="pill-btn" onclick="filterExpiredByReason('TIME')" data-exp-reason="TIME">⏱️ انتهت ساعات الاستخدام <span class="pill-count" id="exp-cnt-TIME">0</span></button>
               <button type="button" class="pill-btn" onclick="filterExpiredByReason('VALIDITY')" data-exp-reason="VALIDITY">📅 انتهت الصلاحية <span class="pill-count" id="exp-cnt-VALIDITY">0</span></button>
               <button type="button" class="pill-btn" onclick="filterExpiredByReason('DATA')" data-exp-reason="DATA">📊 انتهى حجم البيانات <span class="pill-count" id="exp-cnt-DATA">0</span></button>
+              <button type="button" class="pill-btn" id="exp-pill-OTHER" style="display:none;" onclick="filterExpiredByReason('OTHER')" data-exp-reason="OTHER">📌 أسباب أخرى <span class="pill-count" id="exp-cnt-OTHER">0</span></button>
             </div>
           </div>
 
@@ -4056,7 +4854,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     let currentActorId = 1;
     let currentCardsStatusFilter = 'ALL';
     let currentExpiredReasonFilter = 'ALL';
-    let currentExpiredReasonCounts = { ALL: 0, TIME: 0, VALIDITY: 0, DATA: 0 };
+    let currentExpiredReasonCounts = { ALL: 0, TIME: 0, VALIDITY: 0, DATA: 0, OTHER: 0 };
     let currentPrintableBatch = null;
     let currentProfiles = [];
     let currentTemplates = [];
@@ -4284,6 +5082,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
     const TAB_TITLES = {
       dashboard: 'لوحة القيادة ومؤشرات الأداء اللحظية',
+      reports: 'التقارير والمبيعات واستهلاك الرصيد',
       cards: 'إدارة الكروت والمستخدمين',
       sessions: 'المتصلون الآن ومراقبة الجلسات (Live CoA)',
       vouchers: 'توليد وطباعة الكروت (A4)',
@@ -4292,18 +5091,31 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       radius_db: 'فاحص جداول FreeRADIUS وربط MikroTik'
     };
 
+    let currentReportPreset = 'today';
+    let currentReportMode = 'activated';
+    let lastReportData = null;
+
+    function openReportsWithPreset(preset) {
+      currentReportPreset = preset || 'today';
+      updateReportFilterPillsUI();
+      switchTab('reports');
+    }
+
     function switchTab(tab, statusFilter = null) {
       currentTab = tab;
       closeSidebar();
       closeOpenResetMenus();
       const titleEl = document.getElementById('page-title');
       if (titleEl && TAB_TITLES[tab]) titleEl.textContent = TAB_TITLES[tab];
-      ['dashboard', 'cards', 'sessions', 'vouchers', 'profiles', 'resellers', 'radius_db'].forEach((t) => {
+      ['dashboard', 'reports', 'cards', 'sessions', 'vouchers', 'profiles', 'resellers', 'radius_db'].forEach((t) => {
         const sec = document.getElementById('tab-' + t);
         if (sec) sec.style.display = t === tab ? 'block' : 'none';
         const btn = document.getElementById('nav-' + t);
         if (btn) btn.className = 'nav-btn' + (t === tab ? ' active' : '');
       });
+      if (tab === 'reports') {
+        loadReports();
+      }
       if (tab === 'cards') {
         if (statusFilter) {
           currentCardsStatusFilter = statusFilter;
@@ -4328,10 +5140,14 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     function updateExpiredReasonCountsUI(counts) {
       if (!counts) return;
       currentExpiredReasonCounts = counts;
-      ['ALL', 'TIME', 'VALIDITY', 'DATA'].forEach((r) => {
+      ['ALL', 'TIME', 'VALIDITY', 'DATA', 'OTHER'].forEach((r) => {
         const el = document.getElementById('exp-cnt-' + r);
         if (el) el.textContent = Number(counts[r] || 0).toLocaleString('en-US');
       });
+      const otherPill = document.getElementById('exp-pill-OTHER');
+      if (otherPill) {
+        otherPill.style.display = (Number(counts.OTHER || 0) > 0 || currentExpiredReasonFilter === 'OTHER') ? 'inline-flex' : 'none';
+      }
       updateExpiredReasonPillsUI();
     }
 
@@ -4718,12 +5534,22 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           } else if (c.status === 'UNUSED') {
             statusBadge = '<span class="tag tag-indigo">متاح (جديد)</span>';
           } else if (c.status === 'EXPIRED') {
-            const reasons = [];
-            if (c.expired_by_time) reasons.push('⏱️ ساعات الاستخدام');
-            if (c.expired_by_validity) reasons.push('📅 الصلاحية');
-            if (c.expired_by_data) reasons.push('📊 حجم البيانات');
+            const primaryMap = {
+              DATA: '📊 حجم البيانات',
+              TIME: '⏱️ ساعات الاستخدام',
+              VALIDITY: '📅 الصلاحية',
+              OTHER: '📌 أخرى'
+            };
+            const primary = c.primary_expired_reason || (c.expired_by_data ? 'DATA' : c.expired_by_time ? 'TIME' : c.expired_by_validity ? 'VALIDITY' : 'OTHER');
+            const secondary = [];
+            if (primary !== 'TIME' && c.expired_by_time) secondary.push('الساعات');
+            if (primary !== 'VALIDITY' && c.expired_by_validity) secondary.push('الصلاحية');
+            if (primary !== 'DATA' && c.expired_by_data) secondary.push('البيانات');
             statusBadge = '<span class="tag tag-amber">منتهي</span>' +
-              (reasons.length ? '<div style="margin-top:3px; font-size:10px; font-weight:700; color:#9a3412;">' + reasons.join(' • ') + '</div>' : '');
+              '<div style="margin-top:3px; font-size:10px; font-weight:700; color:#9a3412;">' +
+              (primaryMap[primary] || '📌 أخرى') +
+              (secondary.length ? ' <span style="color:#64748b; font-weight:600;">(+ ' + secondary.join('، ') + ')</span>' : '') +
+              '</div>';
           } else {
             statusBadge = '<span class="tag tag-red">معطل</span>';
           }
@@ -5460,7 +6286,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           { id: 'el_pass', type: 'password', visible: false, xPct: isClassic ? 4 : 47, yPct: isClassic ? 64 : 69, wPct: isClassic ? 60 : 29, hPct: isClassic ? 16 : 12, fontFamily: 'monospace', fontSizeCqw: 4.2, fontWeight: '700', color: '#334155', bgColor: 'transparent', align: 'center', direction: 'ltr', letterSpacingEm: 0.04, prefixText: 'كلمة المرور: ', suffixText: '' },
           { id: 'el_serial', type: 'serial', visible: isClassic, xPct: isClassic ? 4 : 70, yPct: isClassic ? 84 : 86, wPct: isClassic ? 46 : 24, hPct: isClassic ? 12 : 10, fontFamily: 'monospace', fontSizeCqw: isClassic ? 3.2 : 2.8, fontWeight: '600', color: '#64748b', bgColor: 'transparent', align: isClassic ? 'left' : 'right', direction: 'ltr', letterSpacingEm: 0, prefixText: '', suffixText: '' },
           { id: 'el_profile', type: 'profile_name', visible: isClassic, xPct: 4, yPct: 22, wPct: 60, hPct: 16, fontFamily: 'Cairo, Tahoma, sans-serif', fontSizeCqw: 4.0, fontWeight: '700', color: '#475569', bgColor: 'transparent', align: 'right', direction: 'rtl', letterSpacingEm: 0, prefixText: '', suffixText: '' },
-          { id: 'el_price', type: 'price', visible: isClassic, xPct: 4, yPct: 4, wPct: 24, hPct: 15, fontFamily: 'Cairo, Tahoma, sans-serif', fontSizeCqw: 4.0, fontWeight: '800', color: '#ffffff', bgColor: '#0f172a', align: 'center', direction: 'rtl', letterSpacingEm: 0, prefixText: '', suffixText: ' ر.س' },
+          { id: 'el_price', type: 'price', visible: isClassic, xPct: 4, yPct: 4, wPct: 24, hPct: 15, fontFamily: 'Cairo, Tahoma, sans-serif', fontSizeCqw: 4.0, fontWeight: '800', color: '#ffffff', bgColor: '#0f172a', align: 'center', direction: 'rtl', letterSpacingEm: 0, prefixText: '', suffixText: ' ر.ي' },
           { id: 'el_data', type: 'data_limit', visible: false, xPct: 4, yPct: 48, wPct: 22, hPct: 14, fontFamily: 'Cairo, Tahoma, sans-serif', fontSizeCqw: 4.2, fontWeight: '800', color: '#0f172a', bgColor: 'transparent', align: 'center', direction: 'rtl', letterSpacingEm: 0, prefixText: '', suffixText: '' },
           { id: 'el_validity', type: 'validity', visible: false, xPct: 4, yPct: 68, wPct: 22, hPct: 14, fontFamily: 'Cairo, Tahoma, sans-serif', fontSizeCqw: 3.8, fontWeight: '700', color: '#334155', bgColor: 'transparent', align: 'center', direction: 'rtl', letterSpacingEm: 0, prefixText: 'الصلاحية: ', suffixText: '' },
           { id: 'el_speed', type: 'speed_limit', visible: false, xPct: 30, yPct: 78, wPct: 30, hPct: 12, fontFamily: 'monospace', fontSizeCqw: 3.4, fontWeight: '700', color: '#4338ca', bgColor: 'transparent', align: 'center', direction: 'ltr', letterSpacingEm: 0, prefixText: '', suffixText: '' },
@@ -6078,7 +6904,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       document.getElementById('st-mode').value = studioDraft.mode || 'IMAGE_OVERLAY';
       const profSel = document.getElementById('st-default-profile');
       profSel.innerHTML = '<option value="">-- بدون ربط تلقائي --</option>' + (currentProfiles || []).map((p) =>
-        '<option value="' + p.id + '" ' + (Number(studioDraft.default_profile_id) === Number(p.id) ? 'selected' : '') + '>' + escapeHtml(p.display_name) + ' (' + p.price + ' ر.س)</option>'
+        '<option value="' + p.id + '" ' + (Number(studioDraft.default_profile_id) === Number(p.id) ? 'selected' : '') + '>' + escapeHtml(p.display_name) + ' (' + p.price + ' ر.ي)</option>'
       ).join('');
       const defWrap = document.getElementById('st-is-default-wrap');
       if (defWrap) defWrap.style.display = currentActorRole === 'SUPER_ADMIN' ? 'flex' : 'none';
@@ -6711,7 +7537,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           method: 'POST',
           body: JSON.stringify({ amount, description: 'شحن رصيد مباشر من الإدارة' })
         });
-        showToast('success', 'تم شحن ' + amount + ' ر.س في محفظة الموزع');
+        showToast('success', 'تم شحن ' + amount + ' ر.ي في محفظة الموزع');
         refreshAll();
       } catch (err) {
         showToast('error', err.message);
@@ -6848,7 +7674,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
             \${a.role === 'SUPER_ADMIN' ? '👑 مدير عام: ' : '🏪 موزع: '}\${a.name}
           </option>
         \`).join('');
-        document.getElementById('actor-balance').textContent = sys.currentActor.balance + ' ر.س';
+        document.getElementById('actor-balance').textContent = sys.currentActor.balance + ' ر.ي';
         document.getElementById('nav-cards-badge').textContent = kpis.vouchers.total;
 
         // 2. 5 Flexible Clickable KPI Cards (Active, Unused, Expired, Live Traffic, Monthly Revenue)
@@ -6883,22 +7709,24 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
             <div class="kpi-icon" style="background:#fef2f2; color:#dc2626;">⌛</div>
           </div>
 
-          <div class="kpi-card" onclick="switchTab('sessions')" title="اضغط لمراقبة استهلاك الجلسات الحية">
+          <div class="kpi-card" onclick="openReportsWithPreset('today')" title="اضغط لعرض تقرير استهلاك اليوم الكامل">
             <div>
-              <div class="kpi-label">إجمالي استهلاك الجلسات الحية</div>
-              <div class="kpi-val" dir="ltr" style="font-size:21px;">\${formatBytes(kpis.totalDownloadBytes + kpis.totalUploadBytes)}</div>
-              <div class="kpi-sub" dir="ltr">↓ \${formatBytes(kpis.totalDownloadBytes)} | ↑ \${formatBytes(kpis.totalUploadBytes)}</div>
-              <span class="kpi-link-hint">تفاصيل الاستهلاك ⬅</span>
+              <div class="kpi-label">إجمالي استهلاك اليوم الكامل</div>
+              <div class="kpi-val" dir="ltr" style="font-size:21px;">\${formatBytes((kpis.todayDownloadBytes ?? kpis.totalDownloadBytes ?? 0) + (kpis.todayUploadBytes ?? kpis.totalUploadBytes ?? 0))}</div>
+              <div class="kpi-sub" dir="ltr">↓ \${formatBytes(kpis.todayDownloadBytes ?? kpis.totalDownloadBytes ?? 0)} | ↑ \${formatBytes(kpis.todayUploadBytes ?? kpis.totalUploadBytes ?? 0)}</div>
+              <div class="kpi-sub" style="color:#b45309; font-weight:700;">الحية الآن: \${formatBytes(kpis.liveTotalBytes ?? ((kpis.liveDownloadBytes || 0) + (kpis.liveUploadBytes || 0)))} • \${Number(kpis.todaySessionsCount || 0).toLocaleString('en-US')} جلسة اليوم</div>
+              <span class="kpi-link-hint">تقرير الاستهلاك اليومي ⬅</span>
             </div>
             <div class="kpi-icon" style="background:#fffbeb; color:#d97706;">⚡</div>
           </div>
 
-          <div class="kpi-card" onclick="switchTab('resellers')" title="اضغط لعرض السجل المالي وإيرادات الشهر">
+          <div class="kpi-card" onclick="openReportsWithPreset('today')" title="اضغط لفتح صفحة التقارير والمبيعات التفصيلية">
             <div>
-              <div class="kpi-label">إيرادات الدفعات الشهرية</div>
-              <div class="kpi-val" style="color:#059669;">\${kpis.revenue.monthly.toFixed(0)} <span style="font-size:13px;">ر.س</span></div>
-              <div class="kpi-sub">مبيعات اليوم: \${kpis.revenue.daily.toFixed(0)} ر.س (\${kpis.revenue.batchesCount} دفعة)</div>
-              <span class="kpi-link-hint" style="color:#059669;">السجل المالي الشهري ⬅</span>
+              <div class="kpi-label">المبيعات الفعلية (هذا الشهر)</div>
+              <div class="kpi-val" style="color:#059669;">\${Math.round(kpis.activatedSales?.monthRetailSales ?? kpis.revenue.monthly).toLocaleString('en-US')} <span style="font-size:13px;">ر.ي</span></div>
+              <div class="kpi-sub">مبيعات اليوم: \${Math.round(kpis.activatedSales?.todayRetailSales ?? 0).toLocaleString('en-US')} ر.ي (\${Number(kpis.activatedSales?.todayCount ?? 0).toLocaleString('en-US')} كرت مفعّل)</div>
+              <div class="kpi-sub" style="color:#475569;">إصدار الدفعات (جملة): \${Math.round(kpis.revenue.monthly).toLocaleString('en-US')} ر.ي</div>
+              <span class="kpi-link-hint" style="color:#059669;">فتح صفحة التقارير والمبيعات ⬅</span>
             </div>
             <div class="kpi-icon" style="background:#ecfdf5; color:#059669;">💰</div>
           </div>
@@ -6975,7 +7803,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           ? '<option value="">-- أنشئ باقة (Profile) أولاً من تبويب الباقات --</option>'
           : profiles.map((p) => \`
           <option value="\${p.id}" \${String(p.id) === String(currentSelectedProf) ? 'selected' : ''}>
-            \${p.display_name} (\${p.speed_limit ? p.speed_limit : 'Queues'}) - التكلفة: \${p.cost_price} | البيع: \${p.price}
+            \${p.display_name} (\${p.speed_limit ? p.speed_limit : 'Queues'}) - التكلفة: \${p.cost_price} ر.ي | البيع: \${p.price} ر.ي
           </option>
         \`).join('');
 
@@ -7013,6 +7841,32 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           }
         }
 
+        // Populate Reports tab dropdowns
+        const repProfSel = document.getElementById('rep-profile');
+        if (repProfSel) {
+          const prevRepProf = repProfSel.value || 'ALL';
+          repProfSel.innerHTML = '<option value="ALL">جميع الباقات</option>' + profiles.map((p) =>
+            '<option value="' + p.id + '" ' + (String(p.id) === String(prevRepProf) ? 'selected' : '') + '>' + escapeHtml(p.display_name) + ' (' + escapeHtml(p.name) + ')</option>'
+          ).join('');
+        }
+        const repResWrap = document.getElementById('rep-reseller-wrap');
+        const repResSel = document.getElementById('rep-reseller');
+        if (repResSel && repResWrap) {
+          if (currentActorRole === 'SUPER_ADMIN') {
+            repResWrap.style.display = 'block';
+            const prevRepRes = repResSel.value || 'ALL';
+            repResSel.innerHTML = '<option value="ALL">جميع الموزعين</option>' + (resData.resellers || []).map((r) =>
+              '<option value="' + r.id + '" ' + (String(r.id) === String(prevRepRes) ? 'selected' : '') + '>' + escapeHtml(r.name) + ' (@' + escapeHtml(r.username) + ')</option>'
+            ).join('');
+          } else {
+            repResWrap.style.display = 'none';
+            repResSel.value = 'ALL';
+          }
+        }
+        if (currentTab === 'reports') {
+          await loadReports();
+        }
+
         // 7. Batches Table
         document.getElementById('batches-tbody').innerHTML = batches.length === 0
           ? '<tr><td colspan="7" style="text-align:center; padding:24px; color:#64748b;">لا توجد دفعات مولّدة في قاعدة البيانات بعد</td></tr>'
@@ -7022,7 +7876,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
             <td style="font-weight:700;">\${b.profile_display_name || '-'}</td>
             <td>\${b.quantity} كرت</td>
             <td>\${b.reseller_name || '-'}</td>
-            <td style="font-weight:800; color:#059669;">\${b.total_cost} ر.س</td>
+            <td style="font-weight:800; color:#059669;">\${b.total_cost} ر.ي</td>
             <td style="font-size:12px; color:#64748b;">\${new Date(b.created_at).toLocaleString('ar-SA')}</td>
             <td>
               <button class="btn btn-primary btn-xs" onclick="loadBatchForPrint(\${b.id})">
@@ -7048,7 +7902,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
                 <span class="tag tag-indigo mono" style="margin-right:8px;">\${p.name}</span>
                 \${Number(p.cards_count) > 0 ? \`<span class="tag tag-emerald" style="margin-right:6px;">🎟️ \${p.cards_count} كرت</span>\` : ''}
                 <div style="font-size:12px; color:#64748b; margin-top:4px;">
-                  سعر البيع: <b>\${p.price}</b> | تكلفة الموزع: <b>\${p.cost_price}</b> | السرعة: <b class="\${p.speed_limit ? 'mono' : ''}">\${formatSpeedLabel(p.speed_limit)}</b>
+                  سعر البيع: <b>\${p.price} ر.ي</b> | تكلفة الموزع: <b>\${p.cost_price} ر.ي</b> | السرعة: <b class="\${p.speed_limit ? 'mono' : ''}">\${formatSpeedLabel(p.speed_limit)}</b>
                 </div>
               </div>
               <div style="display:flex; gap:6px; flex-shrink:0;">
@@ -7096,7 +7950,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
                 <span class="tag tag-emerald">\${r.role}</span>
               </div>
               <div style="font-size:12px; color:#475569; margin-top:4px;">
-                الرصيد الحالي: <b style="color:#059669; font-size:14px;">\${r.balance} ر.س</b> | الحد الائتماني: <b>\${r.credit_limit} ر.س</b> | جوال: \${r.phone || '-'}
+                الرصيد الحالي: <b style="color:#059669; font-size:14px;">\${r.balance} ر.ي</b> | الحد الائتماني: <b>\${r.credit_limit} ر.ي</b> | جوال: \${r.phone || '-'}
               </div>
             </div>
             \${sys.currentActor.role === 'SUPER_ADMIN' ? \`
@@ -7116,7 +7970,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
               <span class="tag \${t.type === 'DEPOSIT' ? 'tag-emerald' : 'tag-amber'}">\${t.type === 'DEPOSIT' ? 'إيداع' : 'خصم دفعة'}</span>
               <b style="margin-right:6px;">\${t.description}</b>
             </div>
-            <div class="mono">المبلغ: <b>\${t.amount} ر.س</b> (الرصيد بعد: \${t.balance_after} ر.س)</div>
+            <div class="mono">المبلغ: <b>\${t.amount} ر.ي</b> (الرصيد بعد: \${t.balance_after} ر.ي)</div>
           </div>
         \`).join('');
 
@@ -7193,6 +8047,362 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       } catch (e) {
         showToast('error', e.message);
       }
+    }
+
+    function updateReportFilterPillsUI() {
+      document.querySelectorAll('#rep-preset-pills .pill-btn').forEach((btn) => {
+        btn.classList.toggle('active', btn.getAttribute('data-preset') === currentReportPreset);
+      });
+      document.querySelectorAll('#rep-mode-pills .pill-btn').forEach((btn) => {
+        btn.classList.toggle('active', btn.getAttribute('data-mode') === currentReportMode);
+      });
+    }
+
+    function setReportPreset(preset) {
+      currentReportPreset = preset || 'today';
+      updateReportFilterPillsUI();
+      loadReports();
+    }
+
+    function onReportCustomDateChange() {
+      currentReportPreset = 'custom';
+      updateReportFilterPillsUI();
+      loadReports();
+    }
+
+    function setReportMode(mode) {
+      currentReportMode = mode === 'batches' ? 'batches' : 'activated';
+      updateReportFilterPillsUI();
+      loadReports();
+    }
+
+    function fmtNum(val, decimals = 0) {
+      return Number(val || 0).toLocaleString('en-US', {
+        minimumFractionDigits: decimals,
+        maximumFractionDigits: decimals
+      });
+    }
+
+    function fmtYer(val) {
+      return fmtNum(Math.round(Number(val || 0))) + ' ر.ي';
+    }
+
+    async function loadReports() {
+      try {
+        updateReportFilterPillsUI();
+        const dateFromEl = document.getElementById('rep-date-from');
+        const dateToEl = document.getElementById('rep-date-to');
+        const profEl = document.getElementById('rep-profile');
+        const resEl = document.getElementById('rep-reseller');
+        const nasEl = document.getElementById('rep-nas');
+
+        const params = new URLSearchParams();
+        params.set('preset', currentReportPreset);
+        if (currentReportPreset === 'custom') {
+          if (dateFromEl && dateFromEl.value) params.set('dateFrom', dateFromEl.value);
+          if (dateToEl && dateToEl.value) params.set('dateTo', dateToEl.value);
+        }
+        params.set('mode', currentReportMode);
+        params.set('profileId', profEl ? profEl.value : 'ALL');
+        params.set('resellerId', resEl ? resEl.value : 'ALL');
+        params.set('nasIp', nasEl ? nasEl.value : 'ALL');
+
+        const data = await api('/api/reports/summary?' + params.toString());
+        lastReportData = data;
+
+        if (dateFromEl && data.period?.dateFrom) dateFromEl.value = data.period.dateFrom;
+        if (dateToEl && data.period?.dateTo) dateToEl.value = data.period.dateTo;
+
+        if (nasEl) {
+          const prevNas = nasEl.value || 'ALL';
+          nasEl.innerHTML = '<option value="ALL">جميع الراوترات</option>' + (data.availableNas || []).map((n) =>
+            '<option value="' + escapeHtml(n.nasname) + '" ' + (String(n.nasname) === String(prevNas) ? 'selected' : '') + '>' + escapeHtml(n.shortname || n.nasname) + ' (' + escapeHtml(n.nasname) + ')</option>'
+          ).join('');
+        }
+
+        renderReports();
+      } catch (err) {
+        showToast('error', err.message);
+      }
+    }
+
+    function renderReports() {
+      const data = lastReportData;
+      if (!data) return;
+      const k = data.kpis || {};
+      const isSuper = data.actorRole === 'SUPER_ADMIN';
+      const expenses = Math.max(0, Number(document.getElementById('rep-expenses')?.value || 0));
+
+      const printMeta = document.getElementById('rep-print-meta');
+      if (printMeta) {
+        printMeta.textContent = 'الفترة: ' + data.period.dateFrom + ' إلى ' + data.period.dateTo +
+          ' | المصدر: ' + (data.mode === 'batches' ? 'إصدار الدفعات (الجملة)' : 'المبيعات الفعلية (تفعيل الكروت)');
+      }
+      const printTime = document.getElementById('rep-print-time');
+      if (printTime) {
+        printTime.textContent = 'تاريخ الطباعة: ' + new Date().toLocaleString('ar-SA');
+      }
+
+      const periodBadge = document.getElementById('rep-period-badge');
+      if (periodBadge) {
+        periodBadge.textContent = data.period.dateFrom === data.period.dateTo
+          ? data.period.dateFrom
+          : (data.period.dateFrom + ' ⬅ ' + data.period.dateTo + ' (' + data.period.spanDays + ' يوم)');
+      }
+
+      const growth = Number(k.salesGrowthPct || 0);
+      const growthText = growth > 0
+        ? ('▲ +' + growth + '% مقارنة بالفترة السابقة')
+        : growth < 0
+          ? ('▼ ' + growth + '% مقارنة بالفترة السابقة')
+          : '● نفس مستوى الفترة السابقة';
+      const growthColor = growth >= 0 ? '#059669' : '#dc2626';
+
+      const mainProfit = isSuper ? Number(k.adminRevenue || 0) : Number(k.resellerProfit || 0);
+      const netAfterExpenses = mainProfit - expenses;
+      const totalExpReasons = Number(k.expiryMix?.DATA || 0) + Number(k.expiryMix?.VALIDITY || 0) + Number(k.expiryMix?.TIME || 0);
+      const dataShare = totalExpReasons > 0 ? Math.round((Number(k.expiryMix?.DATA || 0) / totalExpReasons) * 100) : 0;
+
+      // 1. 5 KPI Cards
+      document.getElementById('reports-kpi-cards').innerHTML =
+        '<div class="kpi-card" style="cursor:default;">' +
+          '<div>' +
+            '<div class="kpi-label">إجمالي المبيعات (قيمة البيع)</div>' +
+            '<div class="kpi-val" style="color:#059669;">' + fmtYer(k.retailSales) + '</div>' +
+            '<div class="kpi-sub" style="color:' + growthColor + '; font-weight:700;">' + growthText + '</div>' +
+            '<div class="kpi-sub">السابقة: ' + fmtYer(k.prevRetailSales) + '</div>' +
+          '</div>' +
+          '<div class="kpi-icon" style="background:#ecfdf5; color:#059669;">💰</div>' +
+        '</div>' +
+
+        '<div class="kpi-card" style="cursor:default;">' +
+          '<div>' +
+            '<div class="kpi-label">' + (isSuper ? 'دخل الإدارة وصافي الربح' : 'صافي ربح الموزع') + '</div>' +
+            '<div class="kpi-val" style="color:#4f46e5;">' + fmtYer(expenses > 0 ? netAfterExpenses : mainProfit) + '</div>' +
+            '<div class="kpi-sub">' + (isSuper
+              ? ('هامش الموزعين: ' + fmtYer(k.resellerMargin) + ' | الجملة: ' + fmtYer(k.wholesaleTotal))
+              : ('تكلفة الجملة: ' + fmtYer(k.wholesaleTotal))) + '</div>' +
+            (expenses > 0 ? '<div class="kpi-sub" style="color:#dc2626;">بعد خصم مصاريف: ' + fmtYer(expenses) + '</div>' : '') +
+          '</div>' +
+          '<div class="kpi-icon" style="background:#eef2ff; color:#4f46e5;">📈</div>' +
+        '</div>' +
+
+        '<div class="kpi-card" style="cursor:default;">' +
+          '<div>' +
+            '<div class="kpi-label">' + (data.mode === 'batches' ? 'الكروت المولّدة' : 'الكروت المفعّلة') + '</div>' +
+            '<div class="kpi-val">' + fmtNum(k.cardsCount) + ' <span style="font-size:13px;">كرت</span></div>' +
+            '<div class="kpi-sub">نشط: ' + fmtNum(k.activeCardsCount) + ' | منتهي: ' + fmtNum(k.expiredCardsCount) + '</div>' +
+            '<div class="kpi-sub">متوسط الكرت: ' + fmtYer(k.avgCardPrice) + '</div>' +
+          '</div>' +
+          '<div class="kpi-icon" style="background:#f1f5f9; color:#0f172a;">🎟️</div>' +
+        '</div>' +
+
+        '<div class="kpi-card" style="cursor:default;">' +
+          '<div>' +
+            '<div class="kpi-label">إجمالي الرصيد المستهلك</div>' +
+            '<div class="kpi-val" dir="ltr" style="font-size:21px; color:#b45309;">' + formatBytes(k.totalBytes) + '</div>' +
+            '<div class="kpi-sub" dir="ltr">↓ ' + formatBytes(k.downloadBytes) + ' | ↑ ' + formatBytes(k.uploadBytes) + '</div>' +
+            '<div class="kpi-sub">' + fmtNum(k.totalSessions) + ' جلسة • ' + formatUptime(k.totalSessionSeconds) + '</div>' +
+          '</div>' +
+          '<div class="kpi-icon" style="background:#fffbeb; color:#d97706;">⚡</div>' +
+        '</div>' +
+
+        '<div class="kpi-card" style="cursor:default;">' +
+          '<div>' +
+            '<div class="kpi-label">التحصيل النقدي وكفاءة الباقات</div>' +
+            '<div class="kpi-val" style="color:#0f172a;">' + fmtYer(k.depositsTotal) + '</div>' +
+            '<div class="kpi-sub">متوسط استهلاك الكرت: <b dir="ltr">' + formatBytes(k.avgBytesPerCard) + '</b></div>' +
+            '<div class="kpi-sub">انتهاء بالبيانات: ' + dataShare + '% (' + fmtNum(k.expiryMix?.DATA || 0) + ' من ' + fmtNum(totalExpReasons) + ')</div>' +
+          '</div>' +
+          '<div class="kpi-icon" style="background:#ecfdf5; color:#059669;">🏦</div>' +
+        '</div>';
+
+      // 2. Daily Chart (last up to 14 days from byDay for clean fit)
+      const allDays = data.byDay || [];
+      const chartDays = allDays.slice(-14);
+      const maxDaySales = Math.max(100, ...chartDays.map((d) => Number(d.retail_sales || 0)));
+      const maxDayGb = Math.max(0.5, ...chartDays.map((d) => Number(d.total_bytes || 0) / 1073741824));
+      const bestSalesDay = allDays.reduce((best, cur) => (Number(cur.retail_sales || 0) > Number(best.retail_sales || 0) ? cur : best), { retail_sales: 0, date: '-' });
+
+      const chartPeakEl = document.getElementById('rep-chart-peak');
+      if (chartPeakEl) {
+        chartPeakEl.textContent = Number(bestSalesDay.retail_sales || 0) > 0
+          ? ('أعلى يوم مبيعات: ' + bestSalesDay.date + ' (' + fmtYer(bestSalesDay.retail_sales) + ')')
+          : 'لا توجد مبيعات مسجلة في هذه الفترة';
+      }
+
+      document.getElementById('rep-daily-chart').innerHTML = chartDays.length === 0
+        ? '<div style="margin:auto; color:#64748b; font-size:12px;">لا توجد بيانات لعرضها</div>'
+        : chartDays.map((d) => {
+          const gbVal = Number(((Number(d.total_bytes || 0)) / 1073741824).toFixed(2));
+          const salesH = Math.max(4, Math.min(100, (Number(d.retail_sales || 0) / maxDaySales) * 100));
+          const gbH = Math.max(4, Math.min(100, (gbVal / maxDayGb) * 100));
+          const shortDate = String(d.date || '').slice(5);
+          return (
+            '<div class="bar-col">' +
+              '<div class="bar-pair">' +
+                '<div class="bar-wrap">' +
+                  '<span class="bar-num" style="color:#059669;">' + (d.retail_sales > 0 ? Math.round(d.retail_sales) : 0) + '</span>' +
+                  '<div class="bar-peak" style="height:' + salesH + '%"></div>' +
+                '</div>' +
+                '<div class="bar-wrap">' +
+                  '<span class="bar-num" style="color:#4338ca;">' + gbVal + 'G</span>' +
+                  '<div class="bar-dl" style="height:' + gbH + '%"></div>' +
+                '</div>' +
+              '</div>' +
+              '<span class="mono" style="font-size:10.5px; font-weight:700; color:#475569;">' + shortDate + '</span>' +
+            '</div>'
+          );
+        }).join('');
+
+      // 3. By Profile Table
+      const byProfile = data.byProfile || [];
+      const profTag = document.getElementById('rep-profiles-total-tag');
+      if (profTag) profTag.textContent = byProfile.length + ' باقة';
+      document.getElementById('rep-by-profile-tbody').innerHTML = byProfile.length === 0
+        ? '<tr><td colspan="7" style="text-align:center; padding:20px; color:#64748b;">لا توجد كروت مطابقة في هذه الفترة</td></tr>'
+        : byProfile.map((p) => {
+          const profitVal = isSuper ? p.admin_revenue : Math.max(0, p.retail_sales - p.wholesale_total);
+          return (
+            '<tr>' +
+              '<td><b>' + escapeHtml(p.profile_display_name) + '</b><div class="mono" style="font-size:10.5px; color:#64748b;">' + escapeHtml(p.profile_name) + ' • ' + fmtYer(p.unit_price) + '</div></td>' +
+              '<td style="font-weight:800;">' + fmtNum(p.cards_count) + '</td>' +
+              '<td><span class="tag tag-indigo">' + p.share_pct + '%</span></td>' +
+              '<td style="font-weight:800; color:#059669;">' + fmtYer(p.retail_sales) + '</td>' +
+              '<td style="font-weight:700; color:#4338ca;">' + fmtYer(profitVal) + '</td>' +
+              '<td class="mono" dir="ltr" style="font-size:11.5px;"><b>' + formatBytes(p.total_bytes) + '</b><div style="font-size:10px; color:#64748b;">متوسط: ' + formatBytes(p.avg_bytes_per_card) + '</div></td>' +
+              '<td style="font-size:11px;">📊 ' + fmtNum(p.expired_by_data) + ' | 📅 ' + fmtNum(p.expired_by_validity) + ' | ⏱️ ' + fmtNum(p.expired_by_time) + '</td>' +
+            '</tr>'
+          );
+        }).join('');
+
+      // 4. By Day Table
+      const daysTag = document.getElementById('rep-days-count-tag');
+      if (daysTag) daysTag.textContent = allDays.length + ' يوم';
+      document.getElementById('rep-by-day-tbody').innerHTML = allDays.length === 0
+        ? '<tr><td colspan="8" style="text-align:center; padding:20px; color:#64748b;">لا توجد أيام في النطاق المحدد</td></tr>'
+        : allDays.slice().reverse().map((d) => {
+          const dayProfit = isSuper ? d.admin_revenue : d.reseller_margin;
+          return (
+            '<tr>' +
+              '<td class="mono" style="font-weight:700;">' + d.date + '</td>' +
+              '<td style="font-weight:800;">' + fmtNum(d.cards_count) + '</td>' +
+              '<td style="font-weight:800; color:#059669;">' + fmtYer(d.retail_sales) + '</td>' +
+              '<td style="font-weight:700; color:#4338ca;">' + fmtYer(dayProfit) + '</td>' +
+              '<td class="mono" dir="ltr" style="font-weight:700;">' + formatBytes(d.total_bytes) + '</td>' +
+              '<td class="mono" dir="ltr" style="color:#059669;">' + formatBytes(d.download_bytes) + '</td>' +
+              '<td class="mono" dir="ltr" style="color:#d97706;">' + formatBytes(d.upload_bytes) + '</td>' +
+              '<td>' + fmtNum(d.sessions_count) + '</td>' +
+            '</tr>'
+          );
+        }).join('');
+
+      // 5. Resellers Table (Super Admin Only)
+      const resCard = document.getElementById('rep-by-reseller-card');
+      const resTbody = document.getElementById('rep-by-reseller-tbody');
+      if (resCard && resTbody) {
+        if (!isSuper) {
+          resCard.style.display = 'none';
+        } else {
+          resCard.style.display = 'block';
+          const byRes = data.byReseller || [];
+          resTbody.innerHTML = byRes.length === 0
+            ? '<tr><td colspan="9" style="text-align:center; padding:18px; color:#64748b;">لا توجد بيانات موزعين</td></tr>'
+            : byRes.map((r) => (
+              '<tr>' +
+                '<td><b>' + escapeHtml(r.name) + '</b> <span class="tag tag-indigo mono">@' + escapeHtml(r.username) + '</span></td>' +
+                '<td>' + fmtNum(r.generated_cards) + '</td>' +
+                '<td style="font-weight:800; color:#4338ca;">' + fmtNum(r.activated_cards) + '</td>' +
+                '<td>' + fmtNum(r.unused_inventory) + '</td>' +
+                '<td style="font-weight:800; color:#059669;">' + fmtYer(r.retail_sales) + '</td>' +
+                '<td>' + fmtYer(r.wholesale_total) + '</td>' +
+                '<td style="color:#b45309; font-weight:700;">' + fmtYer(r.reseller_margin) + '</td>' +
+                '<td style="color:#059669; font-weight:700;">' + fmtYer(r.deposits) + '</td>' +
+                '<td class="mono" style="font-weight:800;">' + fmtYer(r.balance) + '</td>' +
+              '</tr>'
+            )).join('');
+        }
+      }
+
+      // 6. NAS Breakdown Table
+      const byNas = data.byNas || [];
+      document.getElementById('rep-by-nas-tbody').innerHTML = byNas.length === 0
+        ? '<tr><td colspan="6" style="text-align:center; padding:18px; color:#64748b;">لا توجد جلسات مسجلة في هذه الفترة</td></tr>'
+        : byNas.map((n) => (
+          '<tr>' +
+            '<td><b>' + escapeHtml(n.nas_name) + '</b><div class="mono" style="font-size:10.5px; color:#64748b;">' + escapeHtml(n.nas_ip) + '</div></td>' +
+            '<td>' + fmtNum(n.sessions_count) + '</td>' +
+            '<td>' + fmtNum(n.unique_users) + '</td>' +
+            '<td class="mono" dir="ltr" style="color:#059669;">' + formatBytes(n.download_bytes) + '</td>' +
+            '<td class="mono" dir="ltr" style="color:#d97706;">' + formatBytes(n.upload_bytes) + '</td>' +
+            '<td class="mono" dir="ltr" style="font-weight:800;">' + formatBytes(n.total_bytes) + '</td>' +
+          '</tr>'
+        )).join('');
+
+      // 7. Recent Activated Cards Table
+      const recentCards = data.recentActivatedCards || [];
+      document.getElementById('rep-recent-cards-tbody').innerHTML = recentCards.length === 0
+        ? '<tr><td colspan="6" style="text-align:center; padding:18px; color:#64748b;">لا توجد كروت مفعّلة في هذه الفترة</td></tr>'
+        : recentCards.map((c) => (
+          '<tr>' +
+            '<td><button class="user-link" onclick="openUserModal(\\'' + escapeHtml(c.username) + '\\')">' + escapeHtml(c.username) + '</button></td>' +
+            '<td>' + escapeHtml(c.profile_display_name) + '</td>' +
+            '<td style="font-weight:700; color:#059669;">' + fmtYer(c.unit_price) + '</td>' +
+            '<td class="mono" dir="ltr">' + formatBytes(c.used_total_bytes) + '</td>' +
+            '<td><span class="tag ' + (c.status === 'ACTIVE' ? 'tag-emerald' : c.status === 'EXPIRED' ? 'tag-amber' : 'tag-indigo') + '">' + escapeHtml(c.status) + '</span></td>' +
+            '<td style="font-size:11px; color:#64748b;">' + formatDateTime(c.first_used_at) + '</td>' +
+          '</tr>'
+        )).join('');
+    }
+
+    function exportReportCsv() {
+      if (!lastReportData) {
+        showToast('error', 'لا توجد بيانات تقرير جاهزة للتصدير');
+        return;
+      }
+      const d = lastReportData;
+      const k = d.kpis || {};
+      const lines = [];
+      const esc = (v) => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+
+      lines.push(['تقرير RadiusPro ISP', d.period.dateFrom + ' إلى ' + d.period.dateTo, d.mode === 'batches' ? 'إصدار الدفعات' : 'المبيعات الفعلية'].map(esc).join(','));
+      lines.push(['إجمالي المبيعات (ر.ي)', k.retailSales, 'دخل الإدارة (ر.ي)', k.adminRevenue, 'هامش الموزعين (ر.ي)', k.resellerMargin, 'عدد الكروت', k.cardsCount, 'إجمالي الاستهلاك (Bytes)', k.totalBytes].map(esc).join(','));
+      lines.push('');
+      lines.push(['توزيع الباقات', 'العدد', 'النسبة %', 'سعر الكرت', 'المبيعات (ر.ي)', 'دخل الإدارة (ر.ي)', 'الاستهلاك (Bytes)'].map(esc).join(','));
+      (d.byProfile || []).forEach((p) => {
+        lines.push([p.profile_display_name, p.cards_count, p.share_pct, p.unit_price, p.retail_sales, p.admin_revenue, p.total_bytes].map(esc).join(','));
+      });
+      lines.push('');
+      lines.push(['التاريخ', 'عدد الكروت', 'المبيعات (ر.ي)', 'دخل الإدارة (ر.ي)', 'الاستهلاك الكلي (Bytes)', 'التحميل (Bytes)', 'الرفع (Bytes)', 'الجلسات'].map(esc).join(','));
+      (d.byDay || []).forEach((row) => {
+        lines.push([row.date, row.cards_count, row.retail_sales, row.admin_revenue, row.total_bytes, row.download_bytes, row.upload_bytes, row.sessions_count].map(esc).join(','));
+      });
+
+      const csv = '\\uFEFF' + lines.join('\\r\\n');
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'radiuspro-report-' + d.period.dateFrom + '_' + d.period.dateTo + '.csv';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showToast('success', 'تم تصدير التقرير بصيغة CSV بنجاح');
+    }
+
+    function printReport() {
+      if (!lastReportData) {
+        showToast('error', 'لا توجد بيانات تقرير للطباعة');
+        return;
+      }
+      document.body.classList.add('report-print-mode');
+      const cleanup = () => {
+        document.body.classList.remove('report-print-mode');
+        window.removeEventListener('afterprint', cleanup);
+      };
+      window.addEventListener('afterprint', cleanup);
+      window.print();
     }
 
     loadBrandSettings();
@@ -7284,7 +8494,14 @@ const server = http.createServer(async (req, res) => {
         ? store.voucher_cards
         : store.voucher_cards.filter((c) => c.reseller_id === actor.id)
       ).map((c) => ({ ...c, ...store._computeLiveCardState(c) }));
-      const ownedUsernames = new Set(ownedCards.map((c) => c.username));
+      const archivedOwnedCards = isSuper
+        ? store.voucher_cards_archive
+        : store.voucher_cards_archive.filter((c) => c.reseller_id === actor.id);
+
+      const ownedUsernames = new Set([
+        ...ownedCards.map((c) => c.username),
+        ...archivedOwnedCards.map((c) => c.username),
+      ]);
       const activeSessions = isSuper
         ? store.radacct
         : store.radacct.filter((s) => ownedUsernames.has(s.username));
@@ -7292,15 +8509,104 @@ const server = http.createServer(async (req, res) => {
         ? store.voucher_batches
         : store.voucher_batches.filter((b) => b.reseller_id === actor.id);
 
-      const totalUploadBytes = activeSessions.reduce((acc, s) => acc + s.acctinputoctets, 0);
-      const totalDownloadBytes = activeSessions.reduce((acc, s) => acc + s.acctoutputoctets, 0);
-      const dailyRevenue = batches.reduce((acc, b) => acc + b.total_cost, 0);
-      const monthlyRevenue = dailyRevenue * 3.5;
+      const liveUploadBytes = activeSessions.reduce((acc, s) => acc + Number(s.acctinputoctets || 0), 0);
+      const liveDownloadBytes = activeSessions.reduce((acc, s) => acc + Number(s.acctoutputoctets || 0), 0);
+      const liveTotalBytes = liveUploadBytes + liveDownloadBytes;
+
+      const nowDate = new Date();
+      const pad2 = (n) => String(n).padStart(2, '0');
+      const todayKey = `${nowDate.getFullYear()}-${pad2(nowDate.getMonth() + 1)}-${pad2(nowDate.getDate())}`;
+      const monthPrefix = todayKey.slice(0, 7);
+      const toLocalDayKey = (val) => {
+        if (!val) return '';
+        const d = new Date(val);
+        if (Number.isNaN(d.getTime())) return '';
+        return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+      };
+
+      const allDemoSessions = [...store.radacct_history, ...store.radacct_archive];
+      const todaySessions = allDemoSessions.filter((s) => {
+        if (!isSuper && !ownedUsernames.has(s.username)) return false;
+        if (s.acctstoptime === null) return true;
+        return (
+          toLocalDayKey(s.acctstarttime) === todayKey ||
+          toLocalDayKey(s.acctstoptime) === todayKey ||
+          toLocalDayKey(s.acctupdatetime) === todayKey
+        );
+      });
+      const todayUploadBytes = todaySessions.reduce((acc, s) => acc + Number(s.acctinputoctets || 0), 0);
+      const todayDownloadBytes = todaySessions.reduce((acc, s) => acc + Number(s.acctoutputoctets || 0), 0);
+      const todayTotalBytes = todayUploadBytes + todayDownloadBytes;
+
+      const batchById = new Map(store.voucher_batches.map((b) => [Number(b.id), b]));
+      const profileById = new Map(store.profiles_meta.map((p) => [Number(p.id), p]));
+      const resellerById = new Map(store.resellers.map((r) => [Number(r.id), r]));
+
+      const liveNames = new Set(ownedCards.map((c) => c.username));
+      const combinedActivated = [
+        ...ownedCards.filter((c) => c.first_used_at).map((c) => {
+          const b = batchById.get(Number(c.batch_id));
+          const p = profileById.get(Number(c.profile_id));
+          const r = resellerById.get(Number(c.reseller_id));
+          return {
+            first_used_at: c.first_used_at,
+            unit_price: Number(b?.unit_price ?? c.price ?? p?.price ?? 0),
+            unit_cost: Number(b?.unit_cost ?? p?.cost_price ?? 0),
+            reseller_role: r?.role === 'SUPER_ADMIN' ? 'SUPER_ADMIN' : 'RESELLER',
+          };
+        }),
+        ...archivedOwnedCards
+          .filter((c) => c.first_used_at && !liveNames.has(c.username))
+          .map((c) => ({
+            first_used_at: c.first_used_at,
+            unit_price: Number(c.unit_price || 0),
+            unit_cost: Number(c.unit_cost || 0),
+            reseller_role: c.reseller_role === 'SUPER_ADMIN' ? 'SUPER_ADMIN' : 'RESELLER',
+          })),
+      ];
+
+      const activatedSales = {
+        todayCount: 0,
+        todayRetailSales: 0,
+        todayAdminRevenue: 0,
+        monthCount: 0,
+        monthRetailSales: 0,
+        monthAdminRevenue: 0,
+      };
+      for (const item of combinedActivated) {
+        const dk = toLocalDayKey(item.first_used_at);
+        if (!dk) continue;
+        const adminRev = item.reseller_role === 'SUPER_ADMIN' ? item.unit_price : item.unit_cost;
+        if (dk === todayKey) {
+          activatedSales.todayCount += 1;
+          activatedSales.todayRetailSales += item.unit_price;
+          activatedSales.todayAdminRevenue += adminRev;
+        }
+        if (dk.startsWith(monthPrefix)) {
+          activatedSales.monthCount += 1;
+          activatedSales.monthRetailSales += item.unit_price;
+          activatedSales.monthAdminRevenue += adminRev;
+        }
+      }
+
+      const dailyRevenue = batches
+        .filter((b) => toLocalDayKey(b.created_at) === todayKey)
+        .reduce((acc, b) => acc + Number(b.total_cost || 0), 0);
+      const monthlyRevenue = batches
+        .filter((b) => toLocalDayKey(b.created_at).startsWith(monthPrefix))
+        .reduce((acc, b) => acc + Number(b.total_cost || 0), 0);
 
       return sendJson(res, 200, {
         activeSessions: activeSessions.length,
-        totalUploadBytes,
-        totalDownloadBytes,
+        totalUploadBytes: todayUploadBytes,
+        totalDownloadBytes: todayDownloadBytes,
+        todayUploadBytes,
+        todayDownloadBytes,
+        todayTotalBytes,
+        todaySessionsCount: todaySessions.length,
+        liveUploadBytes,
+        liveDownloadBytes,
+        liveTotalBytes,
         vouchers: {
           total: ownedCards.length,
           unused: ownedCards.filter((c) => c.status === 'UNUSED').length,
@@ -7313,6 +8619,7 @@ const server = http.createServer(async (req, res) => {
           monthly: monthlyRevenue,
           batchesCount: batches.length,
         },
+        activatedSales,
         trafficHistory: [
           { time: '10:00', downloadMbps: 38, uploadMbps: 9 },
           { time: '12:00', downloadMbps: 54, uploadMbps: 14 },
@@ -7335,6 +8642,24 @@ const server = http.createServer(async (req, res) => {
         ],
         recentBatches: batches.slice(0, 6),
       });
+    }
+
+    if (pathname === '/api/reports/summary' && req.method === 'GET') {
+      const filters = {
+        preset: parsedUrl.searchParams.get('preset') || 'today',
+        dateFrom: parsedUrl.searchParams.get('dateFrom') || '',
+        dateTo: parsedUrl.searchParams.get('dateTo') || '',
+        mode: parsedUrl.searchParams.get('mode') || 'activated',
+        profileId: parsedUrl.searchParams.get('profileId') || 'ALL',
+        resellerId: parsedUrl.searchParams.get('resellerId') || 'ALL',
+        nasIp: parsedUrl.searchParams.get('nasIp') || 'ALL',
+      };
+      if (dbStore) {
+        const report = await dbStore.getReportsSummary(actor, filters);
+        return sendJson(res, 200, report);
+      }
+      const report = store.getReportsSummary(actor, filters);
+      return sendJson(res, 200, report);
     }
 
     // Cards Directory List with Pagination, Status, Profile, Batch, Reseller, Sort & Search filters
