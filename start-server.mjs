@@ -48,6 +48,7 @@ class RadiusEngine {
   constructor() {
     this.seq = 100;
     this.radcheck = [];
+    this.radreply = [];
     this.radusergroup = [];
     this.radgroupreply = [];
     this.radgroupcheck = [];
@@ -622,14 +623,15 @@ class RadiusEngine {
         id: this.nextId(),
         groupname: dto.name,
         attribute: 'Mikrotik-Rate-Limit',
-        op: ':=',
+        op: '=',
         value: speedLimit,
       });
     }
 
     this.radgroupreply.push(
-      { id: this.nextId(), groupname: dto.name, attribute: 'Port-Limit', op: ':=', value: String(dto.portLimit || 1) },
-      { id: this.nextId(), groupname: dto.name, attribute: 'Acct-Interim-Interval', op: ':=', value: '60' }
+      { id: this.nextId(), groupname: dto.name, attribute: 'Port-Limit', op: '=', value: String(dto.portLimit || 1) },
+      { id: this.nextId(), groupname: dto.name, attribute: 'Acct-Interim-Interval', op: ':=', value: '60' },
+      { id: this.nextId(), groupname: dto.name, attribute: 'Fall-Through', op: '=', value: 'Yes' }
     );
 
     if (dto.timeLimit && dto.timeLimit > 0) {
@@ -684,6 +686,81 @@ class RadiusEngine {
     }
   }
 
+  _parseSimultaneousUse(rawValue) {
+    if (rawValue === undefined || rawValue === null || String(rawValue).trim() === '') {
+      return null;
+    }
+    const parsed = Number(rawValue);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 200) {
+      const err = new Error('عدد المستخدمين يجب أن يكون رقماً صحيحاً بين 1 و 200');
+      err.statusCode = 400;
+      throw err;
+    }
+    return parsed;
+  }
+
+  _applyCardSimultaneousUse(username, customLimit, profileDefaultLimit = 1) {
+    const parsed = this._parseSimultaneousUse(customLimit);
+    const defaultLimit = Number(profileDefaultLimit || 1) || 1;
+
+    this.radcheck = this.radcheck.filter(
+      (r) => !(r.username === username && r.attribute === 'Simultaneous-Use')
+    );
+    this.radreply = this.radreply.filter(
+      (r) => !(r.username === username && r.attribute === 'Port-Limit')
+    );
+    this.radusergroup = this.radusergroup.filter(
+      (u) => !(u.username === username && String(u.groupname || '').startsWith('__sim_use_'))
+    );
+
+    if (parsed !== null && parsed !== defaultLimit) {
+      const grp = `__sim_use_${parsed}`;
+      this.radcheck.push({
+        id: this.nextId(),
+        username,
+        attribute: 'Simultaneous-Use',
+        op: ':=',
+        value: String(parsed),
+      });
+      this.radreply.push({
+        id: this.nextId(),
+        username,
+        attribute: 'Port-Limit',
+        op: ':=',
+        value: String(parsed),
+      });
+      this.radgroupcheck = this.radgroupcheck.filter(
+        (c) => !(c.groupname === grp && c.attribute === 'Simultaneous-Use')
+      );
+      this.radgroupcheck.push({
+        id: this.nextId(),
+        groupname: grp,
+        attribute: 'Simultaneous-Use',
+        op: ':=',
+        value: String(parsed),
+      });
+      this.radgroupreply = this.radgroupreply.filter(
+        (r) => !(r.groupname === grp && r.attribute === 'Port-Limit')
+      );
+      this.radgroupreply.push({
+        id: this.nextId(),
+        groupname: grp,
+        attribute: 'Port-Limit',
+        op: ':=',
+        value: String(parsed),
+      });
+      this.radusergroup.push({
+        id: this.nextId(),
+        username,
+        groupname: grp,
+        priority: 2,
+      });
+      return parsed;
+    }
+
+    return null;
+  }
+
   generateBatch(dto, actor) {
     const profile = this.profiles_meta.find((p) => p.id === Number(dto.profileId));
     if (!profile) throw new Error('الباقة المختارة غير موجودة');
@@ -695,7 +772,39 @@ class RadiusEngine {
       throw new Error('حساب الموزع غير موجود أو موقوف');
     }
 
-    const quantity = Math.max(1, Math.min(2000, Number(dto.quantity || 40)));
+    const generationMode = String(dto.generationMode || 'RANDOM').toUpperCase() === 'CUSTOM' ? 'CUSTOM' : 'RANDOM';
+    let quantity;
+    let customUsername = '';
+    let customPassword = '';
+    let customNotes = '';
+    let requestedSimUse = null;
+
+    if (generationMode === 'CUSTOM') {
+      quantity = 1;
+      customUsername = String(dto.customUsername || '').trim();
+      if (!/^[A-Za-z0-9._@-]{2,64}$/.test(customUsername)) {
+        const err = new Error(
+          'اسم المستخدم للكرت المخصص يجب أن يكون من 2 إلى 64 حرفاً باللغة الإنجليزية أو الأرقام (بدون مسافات، ويسمح بـ . _ - @)'
+        );
+        err.statusCode = 400;
+        throw err;
+      }
+      if (dto.voucherType === 'USER_PASS') {
+        customPassword = String(dto.customPassword || '').trim();
+        if (!customPassword || customPassword.length < 2 || customPassword.length > 64 || /\s/.test(customPassword)) {
+          const err = new Error('يرجى إدخال كلمة مرور صالحة (من 2 إلى 64 حرفاً بدون مسافات)');
+          err.statusCode = 400;
+          throw err;
+        }
+      } else {
+        customPassword = customUsername;
+      }
+      requestedSimUse = this._parseSimultaneousUse(dto.simultaneousUse);
+      customNotes = String(dto.notes || '').trim().slice(0, 255);
+    } else {
+      quantity = Math.max(1, Math.min(2000, Number(dto.quantity || 40)));
+    }
+
     const unitCost = Number(profile.cost_price);
     const totalCost = Number((unitCost * quantity).toFixed(2));
     const unitPrice = Number(profile.price || 0);
@@ -712,32 +821,59 @@ class RadiusEngine {
       }
     }
 
-    const existingUsers = new Set(this.radcheck.map((r) => r.username));
-    const prefix = String(dto.prefix || '').trim();
-    const randLen = Math.max(4, Number(dto.codeLength || 8) - prefix.length);
-    const alphabet = CHARSETS[dto.charsetType || 'NUMERIC'];
-
+    const existingUsers = new Set([
+      ...this.radcheck.map((r) => r.username),
+      ...this.voucher_cards.map((c) => c.username),
+    ]);
     const batchCode = `B-${Date.now().toString(36).toUpperCase().slice(-5)}-${randomCode(
       3,
       CHARSETS.ALPHANUMERIC_UPPER
     )}`;
     const batchId = this.voucher_batches.length + 1;
 
+    let prefix = String(dto.prefix || '').trim();
+    let codeLength = Number(dto.codeLength || 8);
+    let charsetType = CHARSETS[dto.charsetType] ? dto.charsetType : 'NUMERIC';
     const cards = [];
-    while (cards.length < quantity) {
-      const candidate = `${prefix}${randomCode(randLen, alphabet)}`;
-      if (!existingUsers.has(candidate)) {
-        existingUsers.add(candidate);
-        const seq = String(cards.length + 1).padStart(4, '0');
-        const cleartextPassword =
-          dto.voucherType === 'PIN_ONLY' ? candidate : randomCode(4, CHARSETS.ALPHANUMERIC_MIXED);
-        cards.push({
-          username: candidate,
-          cleartextPassword,
-          serialNumber: `${batchCode}-${seq}`,
-        });
+
+    if (generationMode === 'CUSTOM') {
+      if (existingUsers.has(customUsername)) {
+        const err = new Error(`اسم المستخدم (${customUsername}) مستخدم بالفعل في النظام، يرجى اختيار اسم أو رقم آخر`);
+        err.statusCode = 400;
+        throw err;
+      }
+      prefix = '';
+      codeLength = customUsername.length;
+      charsetType = 'ALPHANUMERIC_MIXED';
+      cards.push({
+        username: customUsername,
+        cleartextPassword: customPassword,
+        serialNumber: `${batchCode}-0001`,
+      });
+    } else {
+      const randLen = Math.max(4, codeLength - prefix.length);
+      const alphabet = CHARSETS[charsetType];
+      while (cards.length < quantity) {
+        const candidate = `${prefix}${randomCode(randLen, alphabet)}`;
+        if (!existingUsers.has(candidate)) {
+          existingUsers.add(candidate);
+          const seq = String(cards.length + 1).padStart(4, '0');
+          const cleartextPassword =
+            dto.voucherType === 'PIN_ONLY' ? candidate : randomCode(4, CHARSETS.ALPHANUMERIC_MIXED);
+          cards.push({
+            username: candidate,
+            cleartextPassword,
+            serialNumber: `${batchCode}-${seq}`,
+          });
+        }
       }
     }
+
+    const effectiveNotes = generationMode === 'CUSTOM' ? (customNotes || null) : (dto.notes || null);
+    const savedSimUse =
+      generationMode === 'CUSTOM' && requestedSimUse !== null && requestedSimUse !== Number(profile.simultaneous_use || 1)
+        ? requestedSimUse
+        : null;
 
     const batchRecord = {
       id: batchId,
@@ -752,15 +888,15 @@ class RadiusEngine {
       quantity,
       reseller_id: targetResellerId,
       reseller_name: reseller.name,
-      voucher_type: dto.voucherType || 'PIN_ONLY',
+      voucher_type: dto.voucherType === 'USER_PASS' ? 'USER_PASS' : 'PIN_ONLY',
       prefix,
-      code_length: dto.codeLength || 8,
-      charset_type: dto.charsetType || 'NUMERIC',
+      code_length: codeLength,
+      charset_type: charsetType,
       unit_cost: unitCost,
       total_cost: totalCost,
       unit_price: unitPrice,
       total_price: totalPrice,
-      notes: dto.notes || null,
+      notes: effectiveNotes,
       template_id: dto.templateId && Number(dto.templateId) > 0 ? Number(dto.templateId) : null,
       created_at: new Date().toISOString(),
     };
@@ -795,6 +931,7 @@ class RadiusEngine {
         data_limit_mb: profile.data_limit_mb,
         time_limit: profile.time_limit,
         validity_days: profile.validity_days,
+        simultaneous_use: savedSimUse,
         username: card.username,
         cleartext_password: card.cleartextPassword,
         serial_number: card.serialNumber,
@@ -810,12 +947,19 @@ class RadiusEngine {
         used_uptime_seconds: 0,
         first_used_at: null,
         expires_at: null,
-        notes: dto.notes || '',
+        notes: effectiveNotes || '',
         created_at: new Date().toISOString(),
       });
     }
 
+    if (generationMode === 'CUSTOM' && requestedSimUse !== null) {
+      this._applyCardSimultaneousUse(customUsername, requestedSimUse, profile.simultaneous_use);
+    }
+
     reseller.balance = Number((balanceBefore - totalCost).toFixed(2));
+    const txDesc = generationMode === 'CUSTOM'
+      ? `إنشاء كرت مخصص (${customUsername}) - ${profile.display_name} - دفعة ${batchCode}`
+      : `توليد ${quantity} كرت (${profile.display_name}) - دفعة ${batchCode}`;
     this.reseller_transactions.unshift({
       id: this.nextId(),
       reseller_id: targetResellerId,
@@ -825,7 +969,7 @@ class RadiusEngine {
       amount: totalCost,
       balance_before: balanceBefore,
       balance_after: reseller.balance,
-      description: `توليد ${quantity} كرت (${profile.display_name}) - دفعة ${batchCode}`,
+      description: txDesc,
       created_at: new Date().toISOString(),
     });
 
@@ -919,6 +1063,13 @@ class RadiusEngine {
       }
     }
 
+    const simCheckRow = this.radcheck.find(
+      (r) => r.username === card.username && r.attribute === 'Simultaneous-Use'
+    );
+    const profileSim = Number(profile?.simultaneous_use || 1) || 1;
+    const rawCustomSim = simCheckRow ? Number(simCheckRow.value) : (card.simultaneous_use ? Number(card.simultaneous_use) : null);
+    const customSim = rawCustomSim && rawCustomSim > 0 ? rawCustomSim : null;
+
     return {
       status: effectiveStatus,
       is_online: isOnline,
@@ -932,6 +1083,7 @@ class RadiusEngine {
       expired_by_validity: expiredByValidity,
       expired_by_data: expiredByData,
       primary_expired_reason: primaryExpiredReason,
+      effective_simultaneous_use: customSim || profileSim,
     };
   }
 
@@ -958,6 +1110,14 @@ class RadiusEngine {
     const dataLimitMb = profile?.data_limit_mb ?? null;
     const totalQuotaBytes = dataLimitMb ? Number(dataLimitMb) * 1048576 : null;
     const remainingBytes = totalQuotaBytes !== null ? Math.max(0, totalQuotaBytes - live.used_total_bytes) : null;
+    const simCheckRow = this.radcheck.find(
+      (r) => r.username === username && r.attribute === 'Simultaneous-Use'
+    );
+    const profileSim = Number(profile?.simultaneous_use || 1) || 1;
+    const rawCustomSim = simCheckRow ? Number(simCheckRow.value) : (card.simultaneous_use ? Number(card.simultaneous_use) : null);
+    const customSim = rawCustomSim && rawCustomSim > 0 ? rawCustomSim : null;
+    const effectiveSim = customSim || profileSim;
+    const activeSessionsCount = this.radacct.filter((s) => s.username === username).length;
 
     return {
       card: {
@@ -969,6 +1129,10 @@ class RadiusEngine {
         data_limit_mb: dataLimitMb,
         time_limit: totalLimitSeconds,
         validity_days: profile?.validity_days ?? null,
+        profile_simultaneous_use: profileSim,
+        custom_simultaneous_use: customSim,
+        effective_simultaneous_use: effectiveSim,
+        active_sessions_count: activeSessionsCount,
         price: profile?.price ?? card.price ?? 0,
         remaining_bytes: remainingBytes,
         remaining_seconds: remainingSeconds,
@@ -995,10 +1159,14 @@ class RadiusEngine {
 
     if (newUsername !== oldUsername) {
       const collision = this.voucher_cards.find((c) => c.username === newUsername);
-      if (collision) throw new Error('اسم المستخدم الجديد مستخدم بالفعل لكرت آخر');
+      const rcCollision = this.radcheck.find((r) => r.username === newUsername);
+      if (collision || rcCollision) throw new Error('اسم المستخدم الجديد مستخدم بالفعل لكرت آخر');
 
-      // Update username in radcheck, radusergroup, radacct, radacct_history
+      // Update username in radcheck, radreply, radusergroup, radacct, radacct_history, radacct_archive
       this.radcheck.forEach((r) => {
+        if (r.username === oldUsername) r.username = newUsername;
+      });
+      this.radreply.forEach((r) => {
         if (r.username === oldUsername) r.username = newUsername;
       });
       this.radusergroup.forEach((u) => {
@@ -1008,6 +1176,9 @@ class RadiusEngine {
         if (s.username === oldUsername) s.username = newUsername;
       });
       this.radacct_history.forEach((s) => {
+        if (s.username === oldUsername) s.username = newUsername;
+      });
+      this.radacct_archive.forEach((s) => {
         if (s.username === oldUsername) s.username = newUsername;
       });
       card.username = newUsername;
@@ -1033,9 +1204,20 @@ class RadiusEngine {
         card.time_limit = newProf.time_limit;
         card.validity_days = newProf.validity_days;
 
-        const ug = this.radusergroup.find((u) => u.username === card.username);
+        const ug = this.radusergroup.find(
+          (u) => u.username === card.username && !String(u.groupname || '').startsWith('__sim_use_')
+        );
         if (ug) ug.groupname = newProf.name;
       }
+    }
+
+    if (body.simultaneous_use !== undefined) {
+      const curProf = this.profiles_meta.find((p) => p.id === Number(card.profile_id));
+      card.simultaneous_use = this._applyCardSimultaneousUse(
+        card.username,
+        body.simultaneous_use,
+        curProf?.simultaneous_use || 1
+      );
     }
 
     if (body.custom_rate_limit !== undefined) {
@@ -1225,6 +1407,7 @@ class RadiusEngine {
       const sessIdx = this.radacct.findIndex((s) => s.username === username);
       if (sessIdx !== -1) this.radacct.splice(sessIdx, 1);
       this.radcheck = this.radcheck.filter((r) => r.username !== username);
+      this.radreply = this.radreply.filter((r) => r.username !== username);
       this.radusergroup = this.radusergroup.filter((u) => u.username !== username);
       this.voucher_cards.splice(cardIdx, 1);
       return { message: `تم حذف الكرت (${username}) نهائياً من النظام وجداول FreeRADIUS` };
@@ -4214,22 +4397,29 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         <div class="grid-3 no-print">
           <div class="card">
             <div class="card-title">✨ توليد دفعة كروت جديدة (إدراج فوري في radcheck & radusergroup)</div>
+            <div class="filter-pills" id="gen-mode-pills" style="margin-bottom:12px;">
+              <button type="button" class="pill-btn active" data-gen-mode="RANDOM" onclick="setGenMode('RANDOM')">🎲 توليد دفعة عشوائية</button>
+              <button type="button" class="pill-btn" data-gen-mode="CUSTOM" onclick="setGenMode('CUSTOM')">✍️ إنشاء كرت مخصص (اسم/رقم محدد)</button>
+            </div>
             <form onsubmit="handleGenerateBatch(event)">
-              <div class="form-grid">
+              <div class="form-grid" style="margin-bottom:10px;">
                 <div class="field">
                   <label>الباقة / السرعة (Profile)</label>
                   <select id="gen-profile" onchange="onGenProfileChange()"></select>
                 </div>
                 <div class="field">
-                  <label>عدد الكروت المطلوبة (Quantity)</label>
-                  <input type="number" id="gen-qty" value="40" min="1" max="2000" required />
-                </div>
-                <div class="field">
                   <label>نمط الكرت</label>
-                  <select id="gen-type">
+                  <select id="gen-type" onchange="onGenTypeChange()">
                     <option value="PIN_ONLY">كود موحد (Username = Password)</option>
                     <option value="USER_PASS">اسم مستخدم + كلمة مرور منفصلة</option>
                   </select>
+                </div>
+              </div>
+
+              <div id="gen-random-fields" class="form-grid">
+                <div class="field">
+                  <label>عدد الكروت المطلوبة (Quantity)</label>
+                  <input type="number" id="gen-qty" value="40" min="1" max="2000" required />
                 </div>
                 <div class="field">
                   <label>بادئة الكرت الاختيارية (Prefix)</label>
@@ -4248,7 +4438,32 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
                   </select>
                 </div>
               </div>
-              <button type="submit" class="btn btn-primary btn-block" style="margin-top:8px;">
+
+              <div id="gen-custom-fields" style="display:none; background:#f8fafc; border:1px solid #cbd5e1; border-radius:10px; padding:12px; margin-bottom:10px;">
+                <div class="form-grid">
+                  <div class="field">
+                    <label>اسم المستخدم / رقم الكرت المطلوب</label>
+                    <input type="text" id="gen-custom-username" dir="ltr" maxlength="64" placeholder="مثال: taha أو ahmed2026 أو 770123456" />
+                    <div style="font-size:11px; color:#64748b; margin-top:3px;">أحرف إنجليزية وأرقام بدون مسافات (يقبل . _ - @)</div>
+                  </div>
+                  <div class="field">
+                    <label>كلمة المرور (Password)</label>
+                    <input type="text" id="gen-custom-password" dir="ltr" maxlength="64" placeholder="تلقائي = نفس اسم المستخدم" disabled />
+                    <div id="gen-custom-pass-hint" style="font-size:11px; color:#64748b; margin-top:3px;">عند اختيار كود موحد تكون كلمة المرور مطابقة لاسم المستخدم</div>
+                  </div>
+                  <div class="field">
+                    <label>عدد المستخدمين / الأجهزة المسموحة</label>
+                    <input type="number" id="gen-custom-sim" min="1" max="200" placeholder="فارغ = حسب الباقة" />
+                    <div id="gen-custom-sim-hint" style="font-size:11px; color:#4338ca; font-weight:700; margin-top:3px;">الافتراضي للباقة: 1 جهاز</div>
+                  </div>
+                  <div class="field">
+                    <label>ملاحظات الاشتراك (اختياري)</label>
+                    <input type="text" id="gen-custom-notes" maxlength="255" placeholder="مثال: اشتراك شهري - عائلي" />
+                  </div>
+                </div>
+              </div>
+
+              <button type="submit" id="gen-submit-btn" class="btn btn-primary btn-block" style="margin-top:8px;">
                 ⚡ توليد الدفعة الآن وتجهيز صفحة الطباعة A4
               </button>
             </form>
@@ -4402,10 +4617,17 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
                   <div style="font-size:11px; color:#64748b; margin-top:4px;">مثال: 10240 لـ 10GB أو 20480 لـ 20GB (ضع 0 لغير محدود)</div>
                 </div>
               </div>
-              <div class="field">
-                <label>صلاحية الكارت من أول استخدام (أيام)</label>
-                <input type="number" id="prof-validity" value="30" min="0" />
-                <div style="font-size:11px; color:#64748b; margin-top:4px;">الافتراضي 30 يوماً — يقبل 0 لبدون انتهاء صلاحية</div>
+              <div class="grid-2-form">
+                <div class="field">
+                  <label>صلاحية الكارت من أول استخدام (أيام)</label>
+                  <input type="number" id="prof-validity" value="30" min="0" />
+                  <div style="font-size:11px; color:#64748b; margin-top:4px;">الافتراضي 30 يوماً — يقبل 0 لبدون انتهاء صلاحية</div>
+                </div>
+                <div class="field">
+                  <label>عدد المستخدمين / الأجهزة الافتراضي للباقة</label>
+                  <input type="number" id="prof-sim-use" value="1" min="1" max="200" />
+                  <div style="font-size:11px; color:#64748b; margin-top:4px;">مثال: 1 لكرت شخصي، أو 4 للباقة العائلية</div>
+                </div>
               </div>
               <button type="submit" id="prof-submit-btn" class="btn btn-primary btn-block">💾 حفظ الباقة ومزامنة FreeRADIUS</button>
               <button type="button" id="prof-cancel-btn" class="btn btn-light btn-block" style="display:none; margin-top:8px;" onclick="cancelEditProfile()">✖️ إلغاء التعديل</button>
@@ -5578,6 +5800,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
                 <b>\${c.profile_name || '-'}</b>
                 \${c.profile_display_name && c.profile_display_name !== c.profile_name ? \`<span style="font-size:11px; color:#334155;"> (\${c.profile_display_name})</span>\` : ''}
                 <span style="font-size:11px; color:#64748b;">(\${c.speed_limit ? c.speed_limit : 'Queues'})</span>
+                \${Number(c.effective_simultaneous_use || 1) > 1 ? \`<span class="tag tag-indigo" style="font-size:10px; margin-right:4px;">👥 \${c.effective_simultaneous_use} أجهزة</span>\` : ''}
               </td>
               <td>\${statusBadge}</td>
               <td class="mono" dir="ltr" style="font-size:11.5px;">
@@ -6056,6 +6279,21 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           <div class="um-sec-title" onclick="toggleSec('um-sec-const')">▼ القيود & Wireless & المعلومات الخاصة</div>
           <div class="um-sec-content" id="um-sec-const">
             <div class="um-row">
+              <div class="um-label">:عدد المستخدمين / الأجهزة المسموحة</div>
+              <div>
+                <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+                  <input type="number" id="um-edit-sim-use" class="um-input" min="1" max="200" style="flex:1 1 180px;" value="\${c.custom_simultaneous_use || ''}" placeholder="فارغ = حسب الباقة (\${c.profile_simultaneous_use || 1} جهاز)" />
+                  <button type="button" class="btn btn-light btn-xs" onclick="document.getElementById('um-edit-sim-use').value=''">حسب الباقة</button>
+                </div>
+                <div style="font-size:11px; color:#4338ca; font-weight:700; margin-top:4px;">
+                  المفعل حالياً: \${c.effective_simultaneous_use || c.profile_simultaneous_use || 1} جهاز | المتصلون الآن: \${Number(c.active_sessions_count || 0)} / \${c.effective_simultaneous_use || c.profile_simultaneous_use || 1}
+                </div>
+                <div style="font-size:10.5px; color:#64748b; margin-top:2px;">
+                  عند السماح لأكثر من جهاز، اترك حقل "قفل الماك" أدناه فارغاً حتى لا ينحصر الكرت في جهاز واحد.
+                </div>
+              </div>
+            </div>
+            <div class="um-row">
               <div class="um-label">:قفل الماك (Caller-ID)</div>
               <div style="display:flex; gap:6px; flex-wrap:wrap;">
                 <input type="text" id="um-edit-mac" class="um-input" dir="ltr" style="flex:1 1 180px;" value="\${c.bound_mac || ''}" placeholder="فارغ = يسمح لأي جهاز" />
@@ -6199,6 +6437,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     async function saveUserDetails() {
       if (!activeModalUsername) return;
       try {
+        const simRaw = document.getElementById('um-edit-sim-use')?.value ?? '';
+        const simUse = String(simRaw).trim() === '' ? null : Number(simRaw);
         const payload = {
           username: document.getElementById('um-edit-username').value,
           cleartext_password: document.getElementById('um-edit-password').value,
@@ -6206,7 +6446,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           custom_rate_limit: document.getElementById('um-edit-ratelimit').value,
           bound_mac: document.getElementById('um-edit-mac').value,
           notes: document.getElementById('um-edit-notes').value,
-          profile_id: Number(document.getElementById('um-edit-profile').value)
+          profile_id: Number(document.getElementById('um-edit-profile').value),
+          simultaneous_use: simUse
         };
         const updated = await api('/api/vouchers/cards/' + encodeURIComponent(activeModalUsername), {
           method: 'PUT',
@@ -6622,7 +6863,70 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       renderPrintPreview();
     }
 
+    let currentGenMode = 'RANDOM';
+
+    function updateGenCustomSimHint() {
+      const hintEl = document.getElementById('gen-custom-sim-hint');
+      if (!hintEl) return;
+      const profId = Number(document.getElementById('gen-profile')?.value || 0);
+      const prof = (currentProfiles || []).find((p) => Number(p.id) === profId);
+      const defSim = Number(prof?.simultaneous_use || 1) || 1;
+      hintEl.textContent = 'الافتراضي للباقة المختارة: ' + defSim + ' ' + (defSim === 1 ? 'جهاز' : 'أجهزة');
+    }
+
+    function onGenTypeChange() {
+      const typeEl = document.getElementById('gen-type');
+      const passEl = document.getElementById('gen-custom-password');
+      const hintEl = document.getElementById('gen-custom-pass-hint');
+      if (!typeEl || !passEl) return;
+      const isUserPass = typeEl.value === 'USER_PASS';
+      if (isUserPass) {
+        passEl.disabled = false;
+        passEl.required = currentGenMode === 'CUSTOM';
+        passEl.placeholder = 'أدخل كلمة المرور المطلوبة';
+        if (hintEl) hintEl.textContent = 'من 2 إلى 64 حرفاً بدون مسافات';
+      } else {
+        passEl.disabled = true;
+        passEl.required = false;
+        passEl.value = '';
+        passEl.placeholder = 'تلقائي = نفس اسم المستخدم';
+        if (hintEl) hintEl.textContent = 'عند اختيار كود موحد تكون كلمة المرور مطابقة لاسم المستخدم';
+      }
+    }
+
+    function setGenMode(mode) {
+      currentGenMode = mode === 'CUSTOM' ? 'CUSTOM' : 'RANDOM';
+      document.querySelectorAll('#gen-mode-pills .pill-btn').forEach((btn) => {
+        btn.classList.toggle('active', btn.getAttribute('data-gen-mode') === currentGenMode);
+      });
+      const randBox = document.getElementById('gen-random-fields');
+      const custBox = document.getElementById('gen-custom-fields');
+      const qtyEl = document.getElementById('gen-qty');
+      const lenEl = document.getElementById('gen-len');
+      const custUserEl = document.getElementById('gen-custom-username');
+      const submitBtn = document.getElementById('gen-submit-btn');
+
+      if (currentGenMode === 'CUSTOM') {
+        if (randBox) randBox.style.display = 'none';
+        if (custBox) custBox.style.display = 'block';
+        if (qtyEl) qtyEl.required = false;
+        if (lenEl) lenEl.required = false;
+        if (custUserEl) custUserEl.required = true;
+        if (submitBtn) submitBtn.textContent = '✍️ إنشاء الكرت المخصص وتجهيز الطباعة';
+      } else {
+        if (randBox) randBox.style.display = 'grid';
+        if (custBox) custBox.style.display = 'none';
+        if (qtyEl) qtyEl.required = true;
+        if (lenEl) lenEl.required = true;
+        if (custUserEl) custUserEl.required = false;
+        if (submitBtn) submitBtn.textContent = '⚡ توليد الدفعة الآن وتجهيز صفحة الطباعة A4';
+      }
+      onGenTypeChange();
+      updateGenCustomSimHint();
+    }
+
     function onGenProfileChange() {
+      updateGenCustomSimHint();
       const profId = Number(document.getElementById('gen-profile').value);
       if (!profId) return;
       const matched = currentTemplates.find((t) => Number(t.default_profile_id) === profId);
@@ -6779,17 +7083,43 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     async function handleGenerateBatch(e) {
       e.preventDefault();
       try {
-        const payload = {
-          profileId: Number(document.getElementById('gen-profile').value),
-          quantity: Number(document.getElementById('gen-qty').value),
-          voucherType: document.getElementById('gen-type').value,
-          prefix: document.getElementById('gen-prefix').value,
-          codeLength: Number(document.getElementById('gen-len').value),
-          charsetType: document.getElementById('gen-charset').value,
-          templateId: activeTemplateId || null
-        };
+        const profileId = Number(document.getElementById('gen-profile').value);
+        const voucherType = document.getElementById('gen-type').value;
+        let payload;
+        if (currentGenMode === 'CUSTOM') {
+          const simRaw = document.getElementById('gen-custom-sim').value;
+          payload = {
+            generationMode: 'CUSTOM',
+            profileId,
+            voucherType,
+            customUsername: document.getElementById('gen-custom-username').value.trim(),
+            customPassword: voucherType === 'USER_PASS' ? document.getElementById('gen-custom-password').value.trim() : '',
+            simultaneousUse: String(simRaw || '').trim() === '' ? null : Number(simRaw),
+            notes: document.getElementById('gen-custom-notes').value.trim(),
+            templateId: activeTemplateId || null
+          };
+        } else {
+          payload = {
+            generationMode: 'RANDOM',
+            profileId,
+            quantity: Number(document.getElementById('gen-qty').value),
+            voucherType,
+            prefix: document.getElementById('gen-prefix').value,
+            codeLength: Number(document.getElementById('gen-len').value),
+            charsetType: document.getElementById('gen-charset').value,
+            templateId: activeTemplateId || null
+          };
+        }
         const res = await api('/api/vouchers/batches', { method: 'POST', body: JSON.stringify(payload) });
-        showToast('success', 'تم توليد ' + res.quantity + ' كرت بنجاح في دفعة ' + res.batchCode + ' وإضافتها إلى radcheck!');
+        if (currentGenMode === 'CUSTOM') {
+          showToast('success', 'تم إنشاء الكرت المخصص (' + res.cards[0].username + ') بنجاح وإضافته إلى FreeRADIUS!');
+          document.getElementById('gen-custom-username').value = '';
+          document.getElementById('gen-custom-password').value = '';
+          document.getElementById('gen-custom-sim').value = '';
+          document.getElementById('gen-custom-notes').value = '';
+        } else {
+          showToast('success', 'تم توليد ' + res.quantity + ' كرت بنجاح في دفعة ' + res.batchCode + ' وإضافتها إلى radcheck!');
+        }
         await refreshAll();
         await loadBatchForPrint(res.batchId);
       } catch (err) {
@@ -7436,6 +7766,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       document.getElementById('prof-hours').value = p.time_limit ? Number((Number(p.time_limit) / 3600).toFixed(2)) : 0;
       document.getElementById('prof-quota').value = p.data_limit_mb ? Number(p.data_limit_mb) : 0;
       document.getElementById('prof-validity').value = p.validity_days ? Number(p.validity_days) : 0;
+      document.getElementById('prof-sim-use').value = Number(p.simultaneous_use || 1) || 1;
       document.getElementById('prof-form-title').textContent = '✏️ تعديل الباقة: ' + (p.display_name || p.name);
       document.getElementById('prof-submit-btn').textContent = '💾 حفظ التعديلات ومزامنة FreeRADIUS';
       document.getElementById('prof-cancel-btn').style.display = 'inline-flex';
@@ -7453,6 +7784,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       document.getElementById('prof-hours').value = '72';
       document.getElementById('prof-quota').value = '10240';
       document.getElementById('prof-validity').value = '30';
+      document.getElementById('prof-sim-use').value = '1';
       document.getElementById('prof-form-title').textContent = '➕ إضافة باقة جديدة (تزامن مع radgroupreply)';
       document.getElementById('prof-submit-btn').textContent = '💾 حفظ الباقة ومزامنة FreeRADIUS';
       document.getElementById('prof-cancel-btn').style.display = 'none';
@@ -7469,6 +7801,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         const quotaMb = quotaRaw === '' ? 0 : Number(quotaRaw);
         const validityRaw = document.getElementById('prof-validity').value;
         const validityDays = validityRaw === '' ? 0 : Number(validityRaw);
+        const simUseVal = Math.max(1, Math.min(200, Math.round(Number(document.getElementById('prof-sim-use')?.value || 1) || 1)));
         const payload = {
           name: document.getElementById('prof-name').value.trim(),
           displayName: document.getElementById('prof-display').value.trim(),
@@ -7479,8 +7812,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           dataLimitMb: quotaMb > 0 ? Math.round(quotaMb) : null,
           validityDays: validityDays > 0 ? Math.round(validityDays) : null,
           validity_days: validityDays > 0 ? Math.round(validityDays) : null,
-          simultaneousUse: 1,
-          portLimit: 1
+          simultaneousUse: simUseVal,
+          portLimit: simUseVal
         };
         if (editId) {
           await api('/api/profiles/' + encodeURIComponent(editId), { method: 'PUT', body: JSON.stringify(payload) });
@@ -7806,6 +8139,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
             \${p.display_name} (\${p.speed_limit ? p.speed_limit : 'Queues'}) - التكلفة: \${p.cost_price} ر.ي | البيع: \${p.price} ر.ي
           </option>
         \`).join('');
+        updateGenCustomSimHint();
 
         const filterProfSelect = document.getElementById('cards-profile-filter');
         const currFilterProf = filterProfSelect.value;
@@ -7922,6 +8256,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
               <div style="background:#fffbeb; border:1px solid #fde68a; border-radius:10px; padding:8px 11px;">
                 <div style="font-size:11px; color:#92400e; font-weight:700;">📅 الصلاحية التقويمية</div>
                 <div style="font-size:13px; font-weight:800; color:#78350f; margin-top:2px;">\${formatValidityDays(p.validity_days)}</div>
+              </div>
+              <div style="background:#f5f3ff; border:1px solid #ddd6fe; border-radius:10px; padding:8px 11px;">
+                <div style="font-size:11px; color:#5b21b6; font-weight:700;">👥 الأجهزة المتزامنة</div>
+                <div style="font-size:13px; font-weight:800; color:#4c1d95; margin-top:2px;">\${Number(p.simultaneous_use || 1)} \${Number(p.simultaneous_use || 1) === 1 ? 'جهاز' : 'أجهزة'}</div>
               </div>
             </div>
             <div style="background:#f8fafc; padding:12px; border-radius:10px; border:1px solid #e2e8f0;">
